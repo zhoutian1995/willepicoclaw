@@ -1,6 +1,8 @@
 // PicoClaw - Ultra-lightweight personal AI agent
 // DingTalk channel implementation using Stream Mode
 
+//go:build !embed
+
 package channels
 
 import (

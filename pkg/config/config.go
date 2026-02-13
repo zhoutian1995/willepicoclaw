@@ -150,6 +150,7 @@ type ProvidersConfig struct {
 	Nvidia       ProviderConfig `json:"nvidia"`
 	Moonshot     ProviderConfig `json:"moonshot"`
 	ShengSuanYun ProviderConfig `json:"shengsuanyun"`
+	Fucheers     ProviderConfig `json:"fucheers"`
 }
 
 type ProviderConfig struct {
@@ -250,6 +251,7 @@ func DefaultConfig() *Config {
 			Nvidia:       ProviderConfig{},
 			Moonshot:     ProviderConfig{},
 			ShengSuanYun: ProviderConfig{},
+			Fucheers:     ProviderConfig{},
 		},
 		Gateway: GatewayConfig{
 			Host: "0.0.0.0",
@@ -341,6 +343,9 @@ func (c *Config) GetAPIKey() string {
 	}
 	if c.Providers.ShengSuanYun.APIKey != "" {
 		return c.Providers.ShengSuanYun.APIKey
+	}
+	if c.Providers.Fucheers.APIKey != "" {
+		return c.Providers.Fucheers.APIKey
 	}
 	return ""
 }

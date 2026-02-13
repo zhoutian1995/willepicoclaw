@@ -55,7 +55,7 @@ func (p *HTTPProvider) Chat(ctx context.Context, messages []Message, tools []Too
 	// Strip provider prefix from model name (e.g., moonshot/kimi-k2.5 -> kimi-k2.5)
 	if idx := strings.Index(model, "/"); idx != -1 {
 		prefix := model[:idx]
-		if prefix == "moonshot" || prefix == "nvidia" {
+		if prefix == "moonshot" || prefix == "nvidia" || prefix == "fucheers" {
 			model = model[idx+1:]
 		}
 	}
@@ -297,6 +297,15 @@ func CreateProvider(cfg *config.Config) (LLMProvider, error) {
 					apiBase = "https://router.shengsuanyun.com/api/v1"
 				}
 			}
+		case "fucheers":
+			if cfg.Providers.Fucheers.APIKey != "" {
+				apiKey = cfg.Providers.Fucheers.APIKey
+				apiBase = cfg.Providers.Fucheers.APIBase
+				proxy = cfg.Providers.Fucheers.Proxy
+				if apiBase == "" {
+					apiBase = "https://www.fucheers.top/v1"
+				}
+			}
 		case "claude-cli", "claudecode", "claude-code":
 			workspace := cfg.Agents.Defaults.Workspace
 			if workspace == "" {
@@ -378,6 +387,14 @@ func CreateProvider(cfg *config.Config) (LLMProvider, error) {
 			proxy = cfg.Providers.Nvidia.Proxy
 			if apiBase == "" {
 				apiBase = "https://integrate.api.nvidia.com/v1"
+			}
+
+		case strings.HasPrefix(model, "fucheers/") && cfg.Providers.Fucheers.APIKey != "":
+			apiKey = cfg.Providers.Fucheers.APIKey
+			apiBase = cfg.Providers.Fucheers.APIBase
+			proxy = cfg.Providers.Fucheers.Proxy
+			if apiBase == "" {
+				apiBase = "https://www.fucheers.top/v1"
 			}
 
 		case cfg.Providers.VLLM.APIBase != "":
