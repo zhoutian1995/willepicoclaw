@@ -151,6 +151,8 @@ type ProvidersConfig struct {
 	Moonshot     ProviderConfig `json:"moonshot"`
 	ShengSuanYun ProviderConfig `json:"shengsuanyun"`
 	Fucheers     ProviderConfig `json:"fucheers"`
+	Hajimi       ProviderConfig `json:"hajimi"`
+	Bailian      ProviderConfig `json:"bailian"`
 }
 
 type ProviderConfig struct {
