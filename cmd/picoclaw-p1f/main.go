@@ -5,12 +5,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -65,8 +67,9 @@ type config struct {
 		CustomHeaders map[string]string `json:"custom_headers"`
 	} `json:"model"`
 	Runtime struct {
-		MaxContextRounds int    `json:"max_context_rounds"`
-		StateDir         string `json:"state_dir"`
+		MaxContextRounds int      `json:"max_context_rounds"`
+		StateDir         string   `json:"state_dir"`
+		NTPServers       []string `json:"ntp_servers"`
 	} `json:"runtime"`
 }
 
@@ -100,7 +103,62 @@ func loadConfig(path string) (*config, error) {
 	if cfg.Runtime.MaxContextRounds > 8 {
 		cfg.Runtime.MaxContextRounds = 8
 	}
+	if len(cfg.Runtime.NTPServers) == 0 {
+		cfg.Runtime.NTPServers = []string{"ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"}
+	}
 	return &cfg, nil
+}
+
+const ntpEpochOffset = 2208988800
+
+func ntpUnixTime(packet []byte) (time.Time, error) {
+	if len(packet) < 48 {
+		return time.Time{}, errors.New("short NTP response")
+	}
+	seconds := binary.BigEndian.Uint32(packet[40:44])
+	fraction := binary.BigEndian.Uint32(packet[44:48])
+	if seconds < ntpEpochOffset {
+		return time.Time{}, errors.New("invalid NTP timestamp")
+	}
+	nanoseconds := (uint64(fraction) * 1000000000) >> 32
+	return time.Unix(int64(seconds-ntpEpochOffset), int64(nanoseconds)), nil
+}
+
+func syncClock(servers []string) error {
+	if time.Now().Year() >= 2025 {
+		return nil
+	}
+	var lastErr error
+	for _, server := range servers {
+		conn, err := net.DialTimeout("udp", net.JoinHostPort(server, "123"), 3*time.Second)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		packet := make([]byte, 48)
+		packet[0] = 0x23
+		if _, err = conn.Write(packet); err == nil {
+			_, err = io.ReadFull(conn, packet)
+		}
+		conn.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		current, err := ntpUnixTime(packet)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		tv := syscall.NsecToTimeval(current.UnixNano())
+		if err := syscall.Settimeofday(&tv); err != nil {
+			return fmt.Errorf("set system clock: %w", err)
+		}
+		log.Printf("system clock synchronized from %s", server)
+		return nil
+	}
+	return fmt.Errorf("NTP synchronization failed: %w", lastErr)
 }
 
 type chatMessage struct {
@@ -529,6 +587,9 @@ func main() {
 		log.Fatalf("setup logging: %v", err)
 	}
 	defer closeLog()
+	if err := syncClock(cfg.Runtime.NTPServers); err != nil {
+		log.Fatalf("synchronize clock: %v", err)
+	}
 	svc, err := newService(cfg)
 	if err != nil {
 		log.Fatalf("initialize service: %v", err)

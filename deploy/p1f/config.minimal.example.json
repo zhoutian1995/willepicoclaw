@@ -18,6 +18,7 @@
   },
   "runtime": {
     "max_context_rounds": 8,
-    "state_dir": "/run/robot/state"
+    "state_dir": "/run/robot/state",
+    "ntp_servers": ["ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"]
   }
 }

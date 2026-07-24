@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -68,5 +69,17 @@ func TestStripMentions(t *testing.T) {
 	result := stripMentions("@_user_1 你好", []mentionEvent{{Key: "@_user_1"}})
 	if result != "你好" {
 		t.Fatalf("got %q", result)
+	}
+}
+
+func TestNTPUnixTime(t *testing.T) {
+	packet := make([]byte, 48)
+	binary.BigEndian.PutUint32(packet[40:44], ntpEpochOffset+1767225600)
+	got, err := ntpUnixTime(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unix() != 1767225600 {
+		t.Fatalf("got %d", got.Unix())
 	}
 }
