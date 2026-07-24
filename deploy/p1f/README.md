@@ -1,0 +1,32 @@
+# PicoClaw on SSC306 P1F
+
+This profile runs PicoClaw as the agent layer of the screenless P1F robot.
+
+## Target
+
+- Linux ARMv7 EABI5
+- Static binary
+- External language and multimodal models
+- Feishu WebSocket channel
+- No vendor SDK linked into the Go process
+
+Build through the workspace harness:
+
+```sh
+/home/wille/robot/p1f-robot-workspace/harness/build-picoclaw.sh
+```
+
+The build requires Go 1.25.12 and the `goolm` tag. Without `goolm`, the Matrix dependency selects `libolm` and a `CGO_ENABLED=0` ARMv7 build fails.
+
+## Runtime layout
+
+```text
+/opt/p1f-robot/picoclaw/bin/picoclaw
+/opt/p1f-robot/picoclaw/config/config.json
+/opt/p1f-robot/picoclaw/workspace/
+/opt/p1f-robot/secrets/
+```
+
+`config.p1f.example.json` contains no usable credentials. Create the real configuration on the board or in a private deployment overlay. Never commit Feishu credentials or model API keys.
+
+The initial profile disables shell execution, MCP, cron, and web search. Hardware control is enabled later through an allowlisted `p1fctl` integration after `p1f-hwsvc` exists.

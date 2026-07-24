@@ -1,0 +1,72 @@
+{
+  "version": 3,
+  "agents": {
+    "defaults": {
+      "workspace": "/opt/p1f-robot/picoclaw/workspace",
+      "restrict_to_workspace": true,
+      "allow_read_outside_workspace": false,
+      "model_name": "p1f-external",
+      "max_tokens": 4096,
+      "context_window": 32768,
+      "temperature": 0.4,
+      "max_tool_iterations": 8,
+      "max_llm_retries": 2,
+      "llm_retry_backoff_secs": 2
+    }
+  },
+  "model_list": [
+    {
+      "model_name": "p1f-external",
+      "model": "openai/replace-with-model",
+      "api_keys": ["file:///opt/p1f-robot/secrets/model_api_key"],
+      "api_base": "https://replace-with-provider.example/v1"
+    }
+  ],
+  "channel_list": {
+    "feishu": {
+      "enabled": false,
+      "type": "feishu",
+      "allow_from": [],
+      "placeholder": {
+        "enabled": true,
+        "text": ["正在处理"]
+      },
+      "settings": {
+        "app_id": "",
+        "app_secret": "file:///opt/p1f-robot/secrets/feishu_app_secret",
+        "encrypt_key": "",
+        "verification_token": "",
+        "random_reaction_emoji": [],
+        "is_lark": false
+      }
+    }
+  },
+  "tools": {
+    "allow_read_paths": ["/opt/p1f-robot/picoclaw/workspace"],
+    "allow_write_paths": ["/opt/p1f-robot/picoclaw/workspace"],
+    "web": {
+      "enabled": false
+    },
+    "cron": {
+      "enabled": false,
+      "allow_command": false
+    },
+    "mcp": {
+      "enabled": false
+    },
+    "exec": {
+      "enabled": false
+    },
+    "skills": {
+      "enabled": true
+    }
+  },
+  "heartbeat": {
+    "enabled": true,
+    "interval": 60
+  },
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 18790
+  }
+}
