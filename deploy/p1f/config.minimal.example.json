@@ -19,6 +19,7 @@
   "runtime": {
     "max_context_rounds": 8,
     "state_dir": "/run/robot/state",
+    "ca_bundle": "/run/robot/release/config/ca-certificates.crt",
     "ntp_servers": ["ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"]
   }
 }

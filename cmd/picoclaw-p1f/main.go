@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -70,6 +72,7 @@ type config struct {
 		MaxContextRounds int      `json:"max_context_rounds"`
 		StateDir         string   `json:"state_dir"`
 		NTPServers       []string `json:"ntp_servers"`
+		CABundle         string   `json:"ca_bundle"`
 	} `json:"runtime"`
 }
 
@@ -308,6 +311,7 @@ type service struct {
 	tokenMu   sync.Mutex
 	token     string
 	tokenTill time.Time
+	tlsConfig *tls.Config
 }
 
 func messageText(raw string) string {
@@ -542,17 +546,38 @@ func newService(cfg *config) (*service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load encrypt key: %w", err)
 	}
+	tlsConfig, err := loadTLSConfig(cfg.Runtime.CABundle)
+	if err != nil {
+		return nil, err
+	}
+	transport := &http.Transport{TLSClientConfig: tlsConfig.Clone()}
 	return &service{
 		cfg: cfg, appSecret: appSecret, verify: verify, encrypt: encrypt,
 		model: &openAIClient{
 			endpoint: completionEndpoint(cfg.Model.APIBase), apiKey: apiKey, model: cfg.Model.Name,
 			systemPrompt: cfg.Model.SystemPrompt, maxTokens: cfg.Model.MaxTokens,
 			temperature: cfg.Model.Temperature, customHeaders: cfg.Model.CustomHeaders,
-			httpClient: &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second},
+			httpClient: &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport.Clone()},
 		},
-		sessions: newSessionStore(cfg.Runtime.MaxContextRounds),
-		http:     &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second},
+		sessions:  newSessionStore(cfg.Runtime.MaxContextRounds),
+		http:      &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport},
+		tlsConfig: tlsConfig,
 	}, nil
+}
+
+func loadTLSConfig(caBundle string) (*tls.Config, error) {
+	if caBundle == "" {
+		return &tls.Config{MinVersion: tls.VersionTLS12}, nil
+	}
+	pemData, err := os.ReadFile(caBundle)
+	if err != nil {
+		return nil, fmt.Errorf("read CA bundle: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, errors.New("CA bundle contains no certificates")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}, nil
 }
 
 func setupLogging(stateDir string) (func(), error) {
@@ -598,7 +623,7 @@ func main() {
 	if cfg.Feishu.IsLark {
 		domain = "https://open.larksuite.com"
 	}
-	client := p1fws.New(cfg.Feishu.AppID, svc.appSecret, domain, svc.handlePayload)
+	client := p1fws.New(cfg.Feishu.AppID, svc.appSecret, domain, svc.tlsConfig, svc.handlePayload)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	log.Printf("picoclaw-p1f %s starting", version)

@@ -3,6 +3,7 @@ package p1fws
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ type Client struct {
 	domain    string
 	handler   EventHandler
 	http      *http.Client
+	dialer    *websocket.Dialer
 	mu        sync.Mutex
 	conn      *websocket.Conn
 	chunks    map[string][][]byte
@@ -47,10 +49,14 @@ type response struct {
 	Data       []byte            `json:"data"`
 }
 
-func New(appID, appSecret, domain string, handler EventHandler) *Client {
+func New(appID, appSecret, domain string, tlsConfig *tls.Config, handler EventHandler) *Client {
+	transport := &http.Transport{TLSClientConfig: tlsConfig.Clone()}
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = tlsConfig.Clone()
 	return &Client{
 		appID: appID, appSecret: appSecret, domain: domain, handler: handler,
-		http: &http.Client{Timeout: 30 * time.Second}, chunks: make(map[string][][]byte),
+		http: &http.Client{Timeout: 30 * time.Second, Transport: transport}, dialer: &dialer,
+		chunks: make(map[string][][]byte),
 	}
 }
 
@@ -85,7 +91,7 @@ func (c *Client) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, endpoint, nil)
+	conn, resp, err := c.dialer.DialContext(ctx, endpoint, nil)
 	if err != nil {
 		if resp != nil {
 			return fmt.Errorf("websocket dial HTTP %d: %w", resp.StatusCode, err)
