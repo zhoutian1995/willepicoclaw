@@ -32,7 +32,14 @@ import (
 	"github.com/sipeed/picoclaw/internal/p1fws"
 )
 
-const version = "p1f-minimal-1"
+const version = "p1f-minimal-2"
+
+const (
+	modelModeOpenAICompatible = "openai_compatible"
+	modelModeDisabled         = "disabled"
+	disabledPingReply         = "P1F online"
+	disabledModelReply        = "飞书连接正常；模型尚未配置。"
+)
 
 type secret string
 
@@ -427,6 +434,7 @@ type config struct {
 		IsLark            bool   `json:"is_lark"`
 	} `json:"feishu"`
 	Model struct {
+		Mode          string            `json:"mode"`
 		APIBase       string            `json:"api_base"`
 		APIKey        secret            `json:"api_key"`
 		Name          string            `json:"name"`
@@ -442,6 +450,17 @@ type config struct {
 		NTPServers       []string `json:"ntp_servers"`
 		CABundle         string   `json:"ca_bundle"`
 	} `json:"runtime"`
+}
+
+func normalizeModelMode(value string) (string, error) {
+	switch strings.TrimSpace(value) {
+	case "", modelModeOpenAICompatible:
+		return modelModeOpenAICompatible, nil
+	case modelModeDisabled:
+		return modelModeDisabled, nil
+	default:
+		return "", fmt.Errorf("unsupported model mode %q", value)
+	}
 }
 
 func loadConfig(path string) (*config, error) {
@@ -464,6 +483,11 @@ func loadConfig(path string) (*config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
+	modelMode, err := normalizeModelMode(cfg.Model.Mode)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Model.Mode = modelMode
 	if len(cfg.Model.SystemPrompt) > maxSystemPromptBytes {
 		return nil, fmt.Errorf("model system_prompt exceeds %d bytes", maxSystemPromptBytes)
 	}
@@ -497,7 +521,8 @@ func loadConfig(path string) (*config, error) {
 	if cfg.Feishu.EncryptKey != "" {
 		return nil, errors.New("feishu encrypt_key must be empty in the P1F minimal runtime")
 	}
-	if cfg.Model.APIBase == "" || cfg.Model.Name == "" || cfg.Model.APIKey == "" {
+	if cfg.Model.Mode == modelModeOpenAICompatible &&
+		(cfg.Model.APIBase == "" || cfg.Model.Name == "" || cfg.Model.APIKey == "") {
 		return nil, errors.New("model api_base, name and api_key are required")
 	}
 	if cfg.Model.TimeoutSecs <= 0 {
@@ -1118,6 +1143,20 @@ type service struct {
 	token       string
 	tokenTill   time.Time
 	tlsConfig   *tls.Config
+}
+
+func disabledReplyFor(userText string) string {
+	if strings.TrimSpace(userText) == "/ping" {
+		return disabledPingReply
+	}
+	return disabledModelReply
+}
+
+func (s *service) modelSystemPrompt() string {
+	if s.model == nil {
+		return ""
+	}
+	return s.model.systemPrompt
 }
 
 func messageText(raw string) string {
@@ -2393,7 +2432,11 @@ func (s *service) queueOutboxEntry(entry outboxEntry) bool {
 	var messages []chatMessage
 	var sessionReady bool
 	return s.executor.submitPreparedText(sessionKey, string(entry.Text), func(userText string) {
-		messages, sessionReady = s.sessions.begin(sessionKey, s.model.systemPrompt, userText)
+		if s.model == nil {
+			sessionReady = true
+			return
+		}
+		messages, sessionReady = s.sessions.begin(sessionKey, s.modelSystemPrompt(), userText)
 	}, func(userText string) {
 		delivered := false
 		defer func() {
@@ -2427,14 +2470,16 @@ func (s *service) processOutboxEntry(
 	}
 	historyReply := ""
 	persistHistory := false
-	if sessionReady {
+	if s.model != nil && sessionReady {
 		defer func() { s.sessions.finish(sessionKey, userText, historyReply, persistHistory) }()
 	}
 
 	if entry.State == outboxReceived {
-		reply := "当前会话较多，请稍后再试。"
+		reply := disabledReplyFor(userText)
 		modelSucceeded := false
-		if sessionReady {
+		if s.model != nil && !sessionReady {
+			reply = "当前会话较多，请稍后再试。"
+		} else if s.model != nil {
 			modelCtx, modelCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
 			reply, err = s.model.complete(modelCtx, messages)
 			modelCancel()
@@ -2471,7 +2516,7 @@ func (s *service) processOutboxEntry(
 		log.Printf("persist delivered tombstone failed: %v", deliveredErr)
 		return false
 	}
-	if created && sessionReady && entry.PersistHistory {
+	if created && s.model != nil && sessionReady && entry.PersistHistory {
 		historyReply = reply
 		persistHistory = true
 	}
@@ -2520,7 +2565,11 @@ func (s *service) recoverOutbox(ctx context.Context) error {
 }
 
 func (s *service) answer(chatID, sessionKey, userText, messageID string) {
-	messages, sessionReady := s.sessions.begin(sessionKey, s.model.systemPrompt, userText)
+	if s.model == nil {
+		s.answerPrepared(chatID, sessionKey, userText, messageID, nil, true)
+		return
+	}
+	messages, sessionReady := s.sessions.begin(sessionKey, s.modelSystemPrompt(), userText)
 	s.answerPrepared(chatID, sessionKey, userText, messageID, messages, sessionReady)
 }
 
@@ -2532,6 +2581,15 @@ func (s *service) answerPrepared(
 	root := s.ctx
 	if root == nil {
 		root = context.Background()
+	}
+	if s.model == nil {
+		reply := disabledReplyFor(userText)
+		sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+		defer sendCancel()
+		if err := s.sendText(sendCtx, chatID, reply, messageID); err != nil {
+			log.Printf("feishu send failed: %v", err)
+		}
+		return
 	}
 	if !sessionReady {
 		reply := "当前会话较多，请稍后再试。"
@@ -2563,6 +2621,11 @@ func (s *service) answerPrepared(
 }
 
 func newService(cfg *config) (*service, error) {
+	modelMode, err := normalizeModelMode(cfg.Model.Mode)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Model.Mode = modelMode
 	appSecret, err := cfg.Feishu.AppSecret.load()
 	if err != nil {
 		return nil, fmt.Errorf("load feishu app secret: %w", err)
@@ -2570,31 +2633,38 @@ func newService(cfg *config) (*service, error) {
 	if appSecret == "" {
 		return nil, errors.New("feishu app secret resolved to an empty value")
 	}
-	apiKey, err := cfg.Model.APIKey.load()
-	if err != nil {
-		return nil, fmt.Errorf("load model api key: %w", err)
-	}
-	if apiKey == "" {
-		return nil, errors.New("model api key resolved to an empty value")
-	}
-	customHeaders := make(map[string]string, len(cfg.Model.CustomHeaders))
-	customHeaderBytes := 0
-	for key, reference := range cfg.Model.CustomHeaders {
-		value, err := reference.load()
+	var apiKey string
+	var customHeaders map[string]string
+	if cfg.Model.Mode == modelModeOpenAICompatible {
+		if cfg.Model.APIBase == "" || cfg.Model.Name == "" || cfg.Model.APIKey == "" {
+			return nil, errors.New("model api_base, name and api_key are required")
+		}
+		apiKey, err = cfg.Model.APIKey.load()
 		if err != nil {
-			return nil, fmt.Errorf("load model custom header %q: %w", key, err)
+			return nil, fmt.Errorf("load model api key: %w", err)
 		}
-		if value == "" {
-			return nil, fmt.Errorf("model custom header %q resolved to an empty value", key)
+		if apiKey == "" {
+			return nil, errors.New("model api key resolved to an empty value")
 		}
-		customHeaderBytes += len(key) + len(value)
-		if customHeaderBytes > maxCustomHeaderValueBytes {
-			return nil, fmt.Errorf("model custom headers exceed %d resolved bytes", maxCustomHeaderValueBytes)
+		customHeaders = make(map[string]string, len(cfg.Model.CustomHeaders))
+		customHeaderBytes := 0
+		for key, reference := range cfg.Model.CustomHeaders {
+			value, err := reference.load()
+			if err != nil {
+				return nil, fmt.Errorf("load model custom header %q: %w", key, err)
+			}
+			if value == "" {
+				return nil, fmt.Errorf("model custom header %q resolved to an empty value", key)
+			}
+			customHeaderBytes += len(key) + len(value)
+			if customHeaderBytes > maxCustomHeaderValueBytes {
+				return nil, fmt.Errorf("model custom headers exceed %d resolved bytes", maxCustomHeaderValueBytes)
+			}
+			customHeaders[key] = value
 		}
-		customHeaders[key] = value
-	}
-	if len(customHeaders) == 0 {
-		customHeaders = nil
+		if len(customHeaders) == 0 {
+			customHeaders = nil
+		}
 	}
 	verify, err := cfg.Feishu.VerificationToken.load()
 	if err != nil {
@@ -2616,14 +2686,18 @@ func newService(cfg *config) (*service, error) {
 		return nil, fmt.Errorf("reserve delivered tombstones: %w", err)
 	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig.Clone()}
-	return &service{
-		cfg: cfg, appSecret: appSecret, verify: verify, encrypt: encrypt,
-		model: &openAIClient{
+	var model *openAIClient
+	if cfg.Model.Mode == modelModeOpenAICompatible {
+		model = &openAIClient{
 			endpoint: completionEndpoint(cfg.Model.APIBase), apiKey: apiKey, model: cfg.Model.Name,
 			systemPrompt: cfg.Model.SystemPrompt, maxTokens: cfg.Model.MaxTokens,
 			temperature: cfg.Model.Temperature, customHeaders: customHeaders,
 			httpClient: &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport.Clone()},
-		},
+		}
+	}
+	return &service{
+		cfg: cfg, appSecret: appSecret, verify: verify, encrypt: encrypt,
+		model:     model,
 		sessions:  newSessionStore(cfg.Runtime.MaxContextRounds),
 		executor:  newSessionExecutor(),
 		deduper:   newMessageDeduper(),

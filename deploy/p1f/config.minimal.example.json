@@ -7,14 +7,7 @@
     "is_lark": false
   },
   "model": {
-    "api_base": "https://replace-with-provider.example/v1",
-    "api_key": "file-env://P1F_DEVICE_STATE_DIR/secrets/model_api_key",
-    "name": "replace-with-model",
-    "system_prompt": "你是P1F桌面机器人的中文助手。回答简洁、准确。",
-    "timeout_secs": 60,
-    "max_tokens": 2048,
-    "temperature": 0.4,
-    "custom_headers": {}
+    "mode": "disabled"
   },
   "runtime": {
     "max_context_rounds": 8,

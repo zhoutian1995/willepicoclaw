@@ -1,7 +1,16 @@
 # P1F minimal Feishu runtime
 
-This target supports text-only Feishu direct messages, group mentions, one
-OpenAI-compatible chat-completions endpoint, and eight in-memory context rounds.
+This target supports text-only Feishu direct messages, group mentions, an
+optional OpenAI-compatible chat-completions endpoint, and eight in-memory
+context rounds.
+
+Set `model.mode` to `disabled` to validate Feishu without model credentials.
+`/ping` replies with `P1F online`; every other accepted text message replies
+with `飞书连接正常；模型尚未配置。`. Disabled replies still use the durable
+outbox and deterministic delivery UUID, but they are not stored in session
+history and are never reported as model output. Omitted `model.mode` retains
+the existing `openai_compatible` behavior and requires `api_base`, `api_key`
+and `name`.
 
 It intentionally excludes the general PicoClaw gateway, other channels, media,
 tools, skills, MCP, cron, SQLite, long-term memory, and self-update.

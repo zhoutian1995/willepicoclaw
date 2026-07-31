@@ -463,6 +463,7 @@ func validServiceConfig(t *testing.T) *config {
 	cfg := &config{}
 	cfg.Feishu.AppID = "app-id"
 	cfg.Feishu.AppSecret = secret("file://" + appSecret)
+	cfg.Model.Mode = modelModeOpenAICompatible
 	cfg.Model.APIBase = "https://model.invalid/v1"
 	cfg.Model.APIKey = secret("file://" + apiKey)
 	cfg.Model.Name = "test"
@@ -470,6 +471,83 @@ func validServiceConfig(t *testing.T) *config {
 	cfg.Runtime.MaxContextRounds = 8
 	cfg.Runtime.StateDir = t.TempDir()
 	return cfg
+}
+
+func TestLoadConfigModelModes(t *testing.T) {
+	writeConfig := func(t *testing.T, model map[string]any) string {
+		t.Helper()
+		value := map[string]any{
+			"feishu": map[string]any{
+				"app_id": "app-id", "app_secret": "file:///tmp/p1f-app-secret",
+			},
+			"model": model,
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	legacy, err := loadConfig(writeConfig(t, map[string]any{
+		"api_base": "https://model.invalid/v1",
+		"api_key":  "file:///tmp/p1f-model-key",
+		"name":     "test",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Model.Mode != modelModeOpenAICompatible {
+		t.Fatalf("legacy model mode = %q", legacy.Model.Mode)
+	}
+
+	disabled, err := loadConfig(writeConfig(t, map[string]any{"mode": modelModeDisabled}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.Model.Mode != modelModeDisabled {
+		t.Fatalf("disabled model mode = %q", disabled.Model.Mode)
+	}
+
+	if _, err := loadConfig(writeConfig(t, map[string]any{"mode": "unknown"})); err == nil ||
+		!strings.Contains(err.Error(), "unsupported model mode") {
+		t.Fatalf("unsupported model mode error = %v", err)
+	}
+	if _, err := loadConfig(writeConfig(t, map[string]any{"mode": modelModeOpenAICompatible})); err == nil ||
+		!strings.Contains(err.Error(), "model api_base, name and api_key are required") {
+		t.Fatalf("incomplete compatible mode error = %v", err)
+	}
+}
+
+func TestNewServiceDisabledDoesNotLoadModelSecrets(t *testing.T) {
+	cfg := validServiceConfig(t)
+	cfg.Model.Mode = modelModeDisabled
+	cfg.Model.APIBase = ""
+	cfg.Model.Name = ""
+	cfg.Model.APIKey = "file:///path-that-must-not-be-opened"
+	cfg.Model.CustomHeaders = map[string]secret{
+		"X-Must-Not-Load": "file:///another-path-that-must-not-be-opened",
+	}
+	svc, err := newService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.model != nil {
+		t.Fatal("disabled service initialized a model client")
+	}
+}
+
+func TestDisabledReplyFor(t *testing.T) {
+	if got := disabledReplyFor(" /ping \n"); got != disabledPingReply {
+		t.Fatalf("ping reply = %q", got)
+	}
+	if got := disabledReplyFor("hello"); got != disabledModelReply {
+		t.Fatalf("disabled reply = %q", got)
+	}
 }
 
 func TestSecretRejectsPlainTextAndEnvironmentWithoutDisclosure(t *testing.T) {
@@ -1330,6 +1408,90 @@ func shutdownOutboxService(t *testing.T, svc *service) {
 	defer cancel()
 	if err := svc.executor.shutdown(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDisabledModeUsesDurableReplyWithoutModelOrHistory(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want string
+	}{
+		{name: "ping", text: "/ping", want: disabledPingReply},
+		{name: "status", text: "hello", want: disabledModelReply},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			outbox := newTestOutbox(t)
+			var modelCalls atomic.Int32
+			modelTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				modelCalls.Add(1)
+				return nil, errors.New("disabled mode must not call the model")
+			})
+			sentText := make(chan string, 1)
+			feishuTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var body map[string]string
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					return nil, err
+				}
+				var content map[string]string
+				if err := json.Unmarshal([]byte(body["content"]), &content); err != nil {
+					return nil, err
+				}
+				sentText <- content["text"]
+				return &http.Response{
+					StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
+					Body: io.NopCloser(strings.NewReader(`{"code":0}`)),
+				}, nil
+			})
+			svc := newOutboxTestService(t, outbox, modelTransport, feishuTransport)
+			svc.cfg.Model.Mode = modelModeDisabled
+			svc.model = nil
+
+			binding, err := svc.handlePayloadDelivery(
+				context.Background(), privateTextPayloadWithText("disabled-"+test.name, test.text),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			var entry outboxEntry
+			for {
+				var found bool
+				entry, found, err = outbox.delivered(binding.MessageID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if found {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("disabled reply was not durably delivered")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			shutdownOutboxService(t, svc)
+			select {
+			case got := <-sentText:
+				if got != test.want {
+					t.Fatalf("sent reply = %q, want %q", got, test.want)
+				}
+			default:
+				t.Fatal("disabled reply was not sent")
+			}
+			if entry.PersistHistory {
+				t.Fatal("disabled reply requested history persistence")
+			}
+			if modelCalls.Load() != 0 {
+				t.Fatalf("disabled model calls = %d", modelCalls.Load())
+			}
+			svc.sessions.mu.Lock()
+			sessionCount := len(svc.sessions.sessions)
+			svc.sessions.mu.Unlock()
+			if sessionCount != 0 {
+				t.Fatalf("disabled session history count = %d", sessionCount)
+			}
+		})
 	}
 }
 
