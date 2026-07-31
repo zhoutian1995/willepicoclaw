@@ -10,4 +10,91 @@ Configure the Feishu application for long-connection event delivery and leave
 `encrypt_key` empty. Only `im.message.receive_v1` text events are accepted.
 
 Build with `deploy/p1f/build-minimal.sh`. Secrets must be provided through
-`file://` or `env://` references and must not be committed.
+`file://` or `file-env://STATE_ENV/relative/path` references and must not be
+committed. Direct `env://` secret values are rejected. Non-secret runtime
+release/state paths may use environment references so the same read-only
+release can serve different device-state directories.
+
+The build publishes `build/picoclaw-p1f-linux-armv7`,
+`build/picoclaw-p1f-build.json`, and `build/picoclaw-p1f-evidence/`. Work is
+performed under a same-filesystem temporary directory. Only after all checks
+pass does the script atomically exchange evidence, binary, and finally the
+manifest; the manifest is the publication commit marker. A failed build does
+not replace an earlier successful publication or leave a new manifest.
+
+Evidence records HEAD, clean/dirty state, tracked diff, the exact allowed
+untracked list/archive, dependency list, toolchain, binary size, and SHA256.
+The script captures Git evidence before and after the build and rejects any
+change in status, tracked patch, HEAD/branch, untracked list, or untracked file
+bytes. A final publication guard repeats the comparison immediately before
+the atomic exchange. A dirty-tree binary must be published with this evidence;
+HEAD alone is not a valid source identity.
+
+The Go executable is resolved to an absolute path, pinned by SHA256, and
+rechecked throughout the build. Evidence and manifest record that hash, Go
+version, and the controlled `linux/arm/v7` `go env` fields. The script builds
+the ARMv7 binary twice inside the temporary directory and publishes only when
+the two files are byte-identical.
+
+Before either ARMv7 build, the Harness runs four host-side compatibility gates:
+
+- tagged P1F tests with `-mod=readonly` and cache bypass;
+- the same tagged package tests under the Go race detector;
+- tagged `go vet` for both P1F packages;
+- a generic `./cmd/picoclaw` build using the repository's static
+  `goolm,stdjson` tags and `CGO_ENABLED=0`, proving the P1F entry does not break
+  the complete PicoClaw command without depending on host `libolm` packages.
+
+Each command records a deterministic PASS file in schema-2 evidence. The
+manifest exposes the four results under `verification`; the generic host
+binary remains temporary, while its size and SHA256 are recorded before it is
+deleted with the build workspace.
+
+Untracked evidence is fail-closed. Before tests or any output write, the build
+sorts every non-ignored untracked Git path and permits only these explicit P1F
+classes:
+
+- top-level Go source/tests under `cmd/picoclaw-p1f/`;
+- top-level Go source/tests under `internal/p1fws/`;
+- `deploy/p1f/test-*.sh` test scripts;
+- `deploy/p1f/README*.md` deployment documentation.
+
+All other untracked paths reject the build. Symlinks and other non-regular
+files are rejected even when their names match. Sensitive names and common
+secret, private-key, certificate, and configuration formats are rejected
+before the allowlist check, including `.env`, `*secret*`, `*credential*`,
+`*token*`, private/public key and certificate formats, and JSON/YAML/TOML/INI/
+CONF-style files. Do not add secrets to Git to bypass this boundary. A new
+legitimate P1F untracked class requires a reviewed allowlist change first.
+The build archives and validates the untracked allowlist before and after all
+tests, dependency checks, and both ARMv7 builds. The archives use sorted NUL-
+delimited paths and normalized tar metadata so a byte comparison detects files
+added, removed, replaced, or modified during the build.
+
+A content gate scans the tracked Git patch and every regular text file in the
+allowed untracked archive. It rejects high-confidence credential forms,
+including private-key BEGIN markers, long `github_pat_` and `ghp_` values,
+long OpenAI `sk-` values, full `AKIA` access-key IDs, and long Slack `xox*`
+tokens. The scanner reports only source, credential class, and line number;
+it never prints the matched bytes. Short lookalikes and public-key markers do
+not trigger the gate. The scan runs during dry-run preflight and against each
+exact before/after/publish-guard evidence archive.
+
+Run only the boundary preflight, without tests or writing build outputs:
+
+```sh
+P1F_BUILD_DRY_RUN=1 deploy/p1f/build-minimal.sh
+```
+
+Run the reproducible allow/reject policy tests with:
+
+```sh
+deploy/p1f/test-build-minimal-untracked.sh
+```
+
+Run the offline atomicity, reproducibility, and TOCTOU fault-injection tests
+with:
+
+```sh
+deploy/p1f/test-build-minimal-atomic.sh
+```

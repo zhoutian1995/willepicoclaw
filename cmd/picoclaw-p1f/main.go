@@ -5,9 +5,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,10 +21,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sipeed/picoclaw/internal/p1fws"
 )
@@ -31,23 +36,386 @@ const version = "p1f-minimal-1"
 
 type secret string
 
+const (
+	maxSecretFileBytes        = 64 * 1024
+	maxConfigFileBytes        = 256 * 1024
+	maxSystemPromptBytes      = 32 * 1024
+	maxCustomHeaders          = 32
+	maxCustomHeaderSpecBytes  = 32 * 1024
+	maxCustomHeaderValueBytes = 64 * 1024
+)
+
 func (s secret) load() (string, error) {
 	value := strings.TrimSpace(string(s))
-	if strings.HasPrefix(value, "file://") {
-		data, err := os.ReadFile(strings.TrimPrefix(value, "file://"))
+	if value == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(value, "file-env://") {
+		path, err := resolveFileEnvSecretPath(strings.TrimPrefix(value, "file-env://"))
 		if err != nil {
 			return "", err
 		}
-		return strings.TrimSpace(string(data)), nil
+		return readFileEnvSecret(path)
+	}
+	if strings.HasPrefix(value, "file://") {
+		path := strings.TrimPrefix(value, "file://")
+		if err := validateCanonicalAbsolutePath(path); err != nil {
+			return "", fmt.Errorf("invalid file secret reference: %w", err)
+		}
+		return readSecretFile(path)
 	}
 	if strings.HasPrefix(value, "env://") {
-		name := strings.TrimPrefix(value, "env://")
-		if result := strings.TrimSpace(os.Getenv(name)); result != "" {
-			return result, nil
+		return "", errors.New("env secret references are disabled; use file:// or file-env://")
+	}
+	return "", errors.New("plain-text secret values are disabled; use file:// or file-env://")
+}
+
+func validEnvironmentName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for index, value := range []byte(name) {
+		if (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_' {
+			continue
 		}
+		if index > 0 && value >= '0' && value <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validateCanonicalAbsolutePath(path string) error {
+	if path == "" {
+		return errors.New("path is empty")
+	}
+	if !filepath.IsAbs(path) {
+		return errors.New("path is not absolute")
+	}
+	if filepath.Clean(path) != path {
+		return errors.New("path is not canonical")
+	}
+	return nil
+}
+
+type fileEnvSecretPath struct {
+	base       string
+	components []string
+}
+
+func resolveFileEnvSecretPath(spec string) (fileEnvSecretPath, error) {
+	name, relative, found := strings.Cut(spec, "/")
+	if !found || !validEnvironmentName(name) || relative == "" {
+		return fileEnvSecretPath{}, errors.New("invalid file-env secret reference")
+	}
+	base, found := os.LookupEnv(name)
+	if !found || base == "" {
+		return fileEnvSecretPath{}, fmt.Errorf("environment variable %s is empty", name)
+	}
+	if err := validateCanonicalAbsolutePath(base); err != nil {
+		return fileEnvSecretPath{}, fmt.Errorf("environment variable %s does not contain a canonical absolute path", name)
+	}
+	if filepath.IsAbs(relative) || filepath.Clean(relative) != relative {
+		return fileEnvSecretPath{}, errors.New("file-env secret relative path is not canonical")
+	}
+	components := strings.Split(relative, string(filepath.Separator))
+	for _, component := range components {
+		if component == "" || component == "." || component == ".." {
+			return fileEnvSecretPath{}, errors.New("file-env secret relative path is not canonical")
+		}
+	}
+	return fileEnvSecretPath{base: base, components: components}, nil
+}
+
+func resolveRuntimePath(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(value, "env://") {
+		return value, nil
+	}
+	name := strings.TrimPrefix(value, "env://")
+	if !validEnvironmentName(name) {
+		return "", errors.New("invalid environment path reference")
+	}
+	resolved, found := os.LookupEnv(name)
+	if !found || resolved == "" {
 		return "", fmt.Errorf("environment variable %s is empty", name)
 	}
-	return value, nil
+	return resolved, nil
+}
+
+func validateSecretParentChain(path string) error {
+	for directory := filepath.Dir(path); ; directory = filepath.Dir(directory) {
+		info, err := os.Lstat(directory)
+		if err != nil {
+			return fmt.Errorf("inspect secret parent directory: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("secret parent path is not a real directory")
+		}
+		if info.Mode().Perm()&0o022 != 0 {
+			return errors.New("secret parent directory is group or world writable")
+		}
+		parent := filepath.Dir(directory)
+		if parent == directory {
+			return nil
+		}
+	}
+}
+
+func validateSecretFileInfo(info os.FileInfo) (*syscall.Stat_t, error) {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("secret path is not a regular file")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, errors.New("secret file metadata is unavailable")
+	}
+	if err := validateSecretStat(stat); err != nil {
+		return nil, err
+	}
+	return stat, nil
+}
+
+func validateSecretStat(stat *syscall.Stat_t) error {
+	return validateSecretStatOwner(stat, uint32(os.Geteuid()))
+}
+
+func validateSecretStatOwner(stat *syscall.Stat_t, owner uint32) error {
+	if stat.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return errors.New("secret path is not a regular file")
+	}
+	if stat.Nlink != 1 {
+		return errors.New("secret file must have exactly one hard link")
+	}
+	if stat.Uid != owner {
+		return errors.New("secret file owner does not match the trusted owner")
+	}
+	if os.FileMode(stat.Mode).Perm()&^os.FileMode(0o600) != 0 {
+		return errors.New("secret file permissions are broader than 0600")
+	}
+	if stat.Size < 0 || stat.Size > maxSecretFileBytes {
+		return errors.New("secret file exceeds the byte limit")
+	}
+	return nil
+}
+
+func validateTrustedSecretDirectory(stat *syscall.Stat_t, owner *uint32) error {
+	if stat.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return errors.New("file-env secret path component is not a real directory")
+	}
+	if os.FileMode(stat.Mode).Perm()&0o022 != 0 {
+		return errors.New("file-env secret directory is group or world writable")
+	}
+	if owner == nil {
+		return nil
+	}
+	if stat.Uid != *owner {
+		return errors.New("file-env secret directory owner mismatch")
+	}
+	return nil
+}
+
+func sameTrustedDirectoryMetadata(left, right *syscall.Stat_t) bool {
+	return left.Dev == right.Dev && left.Ino == right.Ino && left.Mode == right.Mode &&
+		left.Uid == right.Uid && left.Gid == right.Gid && left.Ctim == right.Ctim
+}
+
+func readFileEnvSecret(path fileEnvSecretPath) (string, error) {
+	return readFileEnvSecretAfterBaseOpen(path, nil)
+}
+
+func readFileEnvSecretAfterBaseOpen(path fileEnvSecretPath, afterBaseOpen func()) (string, error) {
+	baseFD, err := syscall.Open(path.base,
+		syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", fmt.Errorf("open file-env secret base securely: %w", err)
+	}
+	directoryFDs := []int{baseFD}
+	directoryStats := make([]syscall.Stat_t, 0, len(path.components))
+	defer func() {
+		for index := len(directoryFDs) - 1; index >= 0; index-- {
+			syscall.Close(directoryFDs[index])
+		}
+	}()
+
+	var baseStat syscall.Stat_t
+	if err := syscall.Fstat(baseFD, &baseStat); err != nil {
+		return "", fmt.Errorf("inspect file-env secret base: %w", err)
+	}
+	if err := validateTrustedSecretDirectory(&baseStat, nil); err != nil {
+		return "", err
+	}
+	owner := baseStat.Uid
+	directoryStats = append(directoryStats, baseStat)
+	if afterBaseOpen != nil {
+		afterBaseOpen()
+	}
+	parentFD := baseFD
+	for _, component := range path.components[:len(path.components)-1] {
+		fd, err := syscall.Openat(parentFD, component,
+			syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return "", fmt.Errorf("open file-env secret directory securely: %w", err)
+		}
+		directoryFDs = append(directoryFDs, fd)
+		var stat syscall.Stat_t
+		if err := syscall.Fstat(fd, &stat); err != nil {
+			return "", fmt.Errorf("inspect file-env secret directory: %w", err)
+		}
+		if err := validateTrustedSecretDirectory(&stat, &owner); err != nil {
+			return "", err
+		}
+		directoryStats = append(directoryStats, stat)
+		parentFD = fd
+	}
+
+	fileFD, err := syscall.Openat(parentFD, path.components[len(path.components)-1],
+		syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", fmt.Errorf("open file-env secret securely: %w", err)
+	}
+	file := os.NewFile(uintptr(fileFD), "file-env-secret")
+	if file == nil {
+		syscall.Close(fileFD)
+		return "", errors.New("open file-env secret securely: invalid file descriptor")
+	}
+	defer file.Close()
+
+	var opened syscall.Stat_t
+	if err := syscall.Fstat(fileFD, &opened); err != nil {
+		return "", fmt.Errorf("inspect file-env secret: %w", err)
+	}
+	if err := validateSecretStatOwner(&opened, owner); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read file-env secret: %w", err)
+	}
+	var after syscall.Stat_t
+	if err := syscall.Fstat(fileFD, &after); err != nil {
+		return "", fmt.Errorf("reinspect file-env secret: %w", err)
+	}
+	if err := validateSecretStatOwner(&after, owner); err != nil {
+		return "", err
+	}
+	if !sameSecretMetadata(&opened, &after) || int64(len(data)) != after.Size {
+		return "", errors.New("file-env secret changed while it was being read")
+	}
+	for index, fd := range directoryFDs {
+		var afterDirectory syscall.Stat_t
+		if err := syscall.Fstat(fd, &afterDirectory); err != nil {
+			return "", fmt.Errorf("reinspect file-env secret directory: %w", err)
+		}
+		if !sameTrustedDirectoryMetadata(&directoryStats[index], &afterDirectory) {
+			return "", errors.New("file-env secret directory changed while it was being read")
+		}
+	}
+	return parseSecretFile(data)
+}
+
+func sameSecretIdentity(left, right *syscall.Stat_t) bool {
+	return left.Dev == right.Dev && left.Ino == right.Ino
+}
+
+func sameSecretMetadata(left, right *syscall.Stat_t) bool {
+	return sameSecretIdentity(left, right) &&
+		left.Mode == right.Mode && left.Nlink == right.Nlink &&
+		left.Uid == right.Uid && left.Gid == right.Gid && left.Size == right.Size &&
+		left.Mtim == right.Mtim && left.Ctim == right.Ctim
+}
+
+func parseSecretFile(data []byte) (string, error) {
+	if len(data) > maxSecretFileBytes {
+		return "", errors.New("secret file exceeds the byte limit")
+	}
+	if !utf8.Valid(data) {
+		return "", errors.New("secret file is not valid UTF-8")
+	}
+	if bytes.HasSuffix(data, []byte("\r\n")) {
+		data = data[:len(data)-2]
+	} else if bytes.HasSuffix(data, []byte("\n")) {
+		data = data[:len(data)-1]
+	}
+	for _, value := range string(data) {
+		if unicode.IsControl(value) {
+			return "", errors.New("secret file contains a disallowed control character")
+		}
+	}
+	return string(data), nil
+}
+
+func readSecretFile(path string) (string, error) {
+	if err := validateSecretParentChain(path); err != nil {
+		return "", err
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("inspect secret file: %w", err)
+	}
+	return readSecretFileAfterLstat(path, before)
+}
+
+func readSecretFileAfterLstat(path string, before os.FileInfo) (string, error) {
+	beforeStat, err := validateSecretFileInfo(before)
+	if err != nil {
+		return "", err
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", fmt.Errorf("open secret file securely: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "secret-file")
+	if file == nil {
+		syscall.Close(fd)
+		return "", errors.New("open secret file securely: invalid file descriptor")
+	}
+	defer file.Close()
+
+	var opened syscall.Stat_t
+	if err := syscall.Fstat(fd, &opened); err != nil {
+		return "", fmt.Errorf("inspect opened secret file: %w", err)
+	}
+	if err := validateSecretStat(&opened); err != nil {
+		return "", err
+	}
+	if !sameSecretMetadata(beforeStat, &opened) {
+		return "", errors.New("secret file changed while it was being opened")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read secret file: %w", err)
+	}
+	var after syscall.Stat_t
+	if err := syscall.Fstat(fd, &after); err != nil {
+		return "", fmt.Errorf("reinspect opened secret file: %w", err)
+	}
+	if err := validateSecretStat(&after); err != nil {
+		return "", err
+	}
+	if !sameSecretMetadata(&opened, &after) || int64(len(data)) != after.Size {
+		return "", errors.New("secret file changed while it was being read")
+	}
+	finalInfo, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("reinspect secret file: %w", err)
+	}
+	finalStat, err := validateSecretFileInfo(finalInfo)
+	if err != nil {
+		return "", err
+	}
+	if !sameSecretMetadata(&after, finalStat) {
+		return "", errors.New("secret file path changed while it was being read")
+	}
+	if err := validateSecretParentChain(path); err != nil {
+		return "", err
+	}
+	return parseSecretFile(data)
 }
 
 type config struct {
@@ -66,7 +434,7 @@ type config struct {
 		TimeoutSecs   int               `json:"timeout_secs"`
 		MaxTokens     int               `json:"max_tokens"`
 		Temperature   float64           `json:"temperature"`
-		CustomHeaders map[string]string `json:"custom_headers"`
+		CustomHeaders map[string]secret `json:"custom_headers"`
 	} `json:"model"`
 	Runtime struct {
 		MaxContextRounds int      `json:"max_context_rounds"`
@@ -77,13 +445,51 @@ type config struct {
 }
 
 func loadConfig(path string) (*config, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigFileBytes+1))
+	closeErr := file.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if len(data) > maxConfigFileBytes {
+		return nil, fmt.Errorf("configuration file exceeds %d bytes", maxConfigFileBytes)
 	}
 	var cfg config
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
+	}
+	if len(cfg.Model.SystemPrompt) > maxSystemPromptBytes {
+		return nil, fmt.Errorf("model system_prompt exceeds %d bytes", maxSystemPromptBytes)
+	}
+	if len(cfg.Model.CustomHeaders) > maxCustomHeaders {
+		return nil, fmt.Errorf("model custom_headers exceeds %d entries", maxCustomHeaders)
+	}
+	headerSpecBytes := 0
+	for key, value := range cfg.Model.CustomHeaders {
+		headerSpecBytes += len(key) + len(value)
+		if headerSpecBytes > maxCustomHeaderSpecBytes {
+			return nil, fmt.Errorf("model custom_headers exceeds %d total bytes", maxCustomHeaderSpecBytes)
+		}
+	}
+	if cfg.Runtime.StateDir != "" {
+		resolved, err := resolveRuntimePath(cfg.Runtime.StateDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve runtime state_dir: %w", err)
+		}
+		cfg.Runtime.StateDir = resolved
+	}
+	if cfg.Runtime.CABundle != "" {
+		resolved, err := resolveRuntimePath(cfg.Runtime.CABundle)
+		if err != nil {
+			return nil, fmt.Errorf("resolve runtime ca_bundle: %w", err)
+		}
+		cfg.Runtime.CABundle = resolved
 	}
 	if cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
 		return nil, errors.New("feishu app_id and app_secret are required")
@@ -97,8 +503,14 @@ func loadConfig(path string) (*config, error) {
 	if cfg.Model.TimeoutSecs <= 0 {
 		cfg.Model.TimeoutSecs = 60
 	}
+	if cfg.Model.TimeoutSecs > 300 {
+		cfg.Model.TimeoutSecs = 300
+	}
 	if cfg.Model.MaxTokens <= 0 {
 		cfg.Model.MaxTokens = 2048
+	}
+	if cfg.Model.MaxTokens > 4096 {
+		cfg.Model.MaxTokens = 4096
 	}
 	if cfg.Runtime.MaxContextRounds <= 0 {
 		cfg.Runtime.MaxContextRounds = 8
@@ -170,38 +582,418 @@ type chatMessage struct {
 }
 
 type sessionStore struct {
-	mu        sync.Mutex
-	maxRounds int
-	sessions  map[string][]chatMessage
+	mu               sync.Mutex
+	maxRounds        int
+	maxSessions      int
+	maxHistoryBytes  int
+	usedHistoryBytes int
+	sequence         uint64
+	sessions         map[string]*sessionHistory
+}
+
+type sessionHistory struct {
+	messages  []chatMessage
+	textBytes int
+	lastUsed  uint64
+	inUse     int
 }
 
 func newSessionStore(maxRounds int) *sessionStore {
-	return &sessionStore{maxRounds: maxRounds, sessions: make(map[string][]chatMessage)}
+	return newSessionStoreWithLimit(maxRounds, maxSessionHistories)
 }
 
-func (s *sessionStore) messages(key, systemPrompt, userText string) []chatMessage {
+func newSessionStoreWithLimit(maxRounds, maxSessions int) *sessionStore {
+	return newSessionStoreWithLimits(maxRounds, maxSessions, maxHistoryTextBytes)
+}
+
+func newSessionStoreWithLimits(maxRounds, maxSessions, maxHistoryBytes int) *sessionStore {
+	return &sessionStore{
+		maxRounds: maxRounds, maxSessions: maxSessions, maxHistoryBytes: maxHistoryBytes,
+		sessions: make(map[string]*sessionHistory),
+	}
+}
+
+func (s *sessionStore) touchLocked(history *sessionHistory) {
+	s.sequence++
+	history.lastUsed = s.sequence
+}
+
+func (s *sessionStore) evictLRUIdleLocked(excludeKey string) bool {
+	victimKey := ""
+	var victimSequence uint64
+	for key, history := range s.sessions {
+		if key == excludeKey || history.inUse != 0 ||
+			(victimKey != "" && history.lastUsed >= victimSequence) {
+			continue
+		}
+		victimKey = key
+		victimSequence = history.lastUsed
+	}
+	if victimKey == "" {
+		return false
+	}
+	s.usedHistoryBytes -= s.sessions[victimKey].textBytes
+	delete(s.sessions, victimKey)
+	return true
+}
+
+func (s *sessionStore) makeRoomLocked() bool {
+	for len(s.sessions) >= s.maxSessions {
+		if !s.evictLRUIdleLocked("") {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *sessionStore) begin(key, systemPrompt, userText string) ([]chatMessage, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result := make([]chatMessage, 0, len(s.sessions[key])+2)
+	history := s.sessions[key]
+	if history == nil {
+		if !s.makeRoomLocked() {
+			return nil, false
+		}
+		history = &sessionHistory{}
+		s.sessions[key] = history
+	}
+	history.inUse++
+	s.touchLocked(history)
+	result := make([]chatMessage, 0, len(history.messages)+2)
 	if systemPrompt != "" {
 		result = append(result, chatMessage{Role: "system", Content: systemPrompt})
 	}
-	result = append(result, s.sessions[key]...)
+	result = append(result, history.messages...)
 	result = append(result, chatMessage{Role: "user", Content: userText})
-	return result
+	return result, true
 }
 
-func (s *sessionStore) append(key, userText, assistantText string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	history := append(s.sessions[key],
+func boundedHistoryText(value string) string {
+	if len(value) <= maxStoredTextBytes {
+		return value
+	}
+	end := maxStoredTextBytes
+	for end > 0 && !utf8.ValidString(value[:end]) {
+		end--
+	}
+	return value[:end]
+}
+
+func chatMessagesTextBytes(messages []chatMessage) int {
+	total := 0
+	for _, message := range messages {
+		total += len(message.Content)
+	}
+	return total
+}
+
+func (s *sessionStore) commitLocked(key string, history *sessionHistory, userText, assistantText string) bool {
+	userText = boundedHistoryText(userText)
+	assistantText = boundedHistoryText(assistantText)
+	retained := history.messages
+	retainedBytes := history.textBytes
+	maxMessages := s.maxRounds * 2
+	if remove := len(retained) + 2 - maxMessages; remove > 0 {
+		retainedBytes -= chatMessagesTextBytes(retained[:remove])
+		retained = retained[remove:]
+	}
+	newBytes := retainedBytes + len(userText) + len(assistantText)
+	projectedBytes := s.usedHistoryBytes - history.textBytes + newBytes
+	neededBytes := projectedBytes - s.maxHistoryBytes
+	if neededBytes > 0 {
+		evictableBytes := 0
+		for candidateKey, candidate := range s.sessions {
+			if candidateKey != key && candidate.inUse == 0 {
+				evictableBytes += candidate.textBytes
+			}
+		}
+		if evictableBytes < neededBytes {
+			return false
+		}
+	}
+	for projectedBytes > s.maxHistoryBytes {
+		if !s.evictLRUIdleLocked(key) {
+			return false
+		}
+		projectedBytes = s.usedHistoryBytes - history.textBytes + newBytes
+	}
+
+	messages := make([]chatMessage, 0, len(retained)+2)
+	messages = append(messages, retained...)
+	messages = append(messages,
 		chatMessage{Role: "user", Content: userText},
 		chatMessage{Role: "assistant", Content: assistantText})
-	maxMessages := s.maxRounds * 2
-	if len(history) > maxMessages {
-		history = append([]chatMessage(nil), history[len(history)-maxMessages:]...)
+	s.usedHistoryBytes = projectedBytes
+	history.messages = messages
+	history.textBytes = newBytes
+	return true
+}
+
+func (s *sessionStore) finish(key, userText, assistantText string, persist bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	history := s.sessions[key]
+	if history == nil || history.inUse == 0 {
+		return
 	}
-	s.sessions[key] = history
+	if persist {
+		s.commitLocked(key, history, userText, assistantText)
+	}
+	history.inUse--
+	s.touchLocked(history)
+	if history.inUse == 0 && len(history.messages) == 0 {
+		delete(s.sessions, key)
+	}
+}
+
+type sessionExecutor struct {
+	mu               sync.Mutex
+	queues           map[string][]sessionTask
+	running          map[string]bool
+	tokens           chan struct{}
+	maxTaskTextBytes int
+	taskTextBytes    int
+	stopped          bool
+	wg               sync.WaitGroup
+}
+
+type sessionTask struct {
+	text    string
+	prepare func(string)
+	run     func(string)
+}
+
+const (
+	maxPendingTasksPerSession  = 8
+	maxActiveSessions          = 16
+	maxSessionHistories        = 16
+	maxConcurrentAnswers       = 4
+	messageDedupeMaxEntries    = 256
+	messageDedupeTTL           = 30 * time.Minute
+	maxIncomingTextBytes       = 16 * 1024
+	maxStoredTextBytes         = 16 * 1024
+	maxHistoryTextBytes        = 512 * 1024
+	maxPendingTaskTextBytes    = 256 * 1024
+	maxModelResponseBytes      = 256 * 1024
+	maxFinalTextBytes          = 16 * 1024
+	outboxVersion              = 1
+	outboxDirectoryName        = "picoclaw-p1f-outbox"
+	maxOutboxEntries           = 256
+	maxOutboxBytes             = 2 * 1024 * 1024
+	maxOutboxEntryBytes        = 64 * 1024
+	maxOutboxIDBytes           = 512
+	deliveredTombstoneTTL      = 24 * time.Hour
+	maxDeliveredEntries        = 1024
+	maxDeliveredBytes          = 2 * 1024 * 1024
+	maxDeliveredTombstoneBytes = 2 * 1024
+)
+
+var (
+	errModelResponseTooLarge = errors.New("model response exceeds byte limit")
+	errModelReplyTooLarge    = errors.New("model reply exceeds byte limit")
+	errFinalTextTooLarge     = errors.New("final text exceeds byte limit")
+	errOutboxFull            = errors.New("outbox capacity reached")
+	errDeliveredFull         = errors.New("delivered tombstone capacity reached")
+)
+
+func newSessionExecutor() *sessionExecutor {
+	return newSessionExecutorWithBudget(maxPendingTaskTextBytes)
+}
+
+func newSessionExecutorWithBudget(maxTaskTextBytes int) *sessionExecutor {
+	return &sessionExecutor{
+		queues: make(map[string][]sessionTask), running: make(map[string]bool),
+		tokens: make(chan struct{}, maxConcurrentAnswers), maxTaskTextBytes: maxTaskTextBytes,
+	}
+}
+
+func (e *sessionExecutor) submit(key string, task func()) bool {
+	return e.submitPrepared(key, nil, task)
+}
+
+func (e *sessionExecutor) submitPrepared(key string, prepare, task func()) bool {
+	var prepared func(string)
+	if prepare != nil {
+		prepared = func(string) { prepare() }
+	}
+	return e.submitPreparedText(key, "", prepared, func(string) { task() })
+}
+
+func (e *sessionExecutor) submitPreparedText(
+	key, taskText string,
+	prepare func(string),
+	task func(string),
+) bool {
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return false
+	}
+	if len(e.queues[key]) >= maxPendingTasksPerSession {
+		e.mu.Unlock()
+		return false
+	}
+	if !e.running[key] && len(e.running) >= maxActiveSessions {
+		e.mu.Unlock()
+		return false
+	}
+	textBytes := len(taskText)
+	if textBytes > e.maxTaskTextBytes-e.taskTextBytes {
+		e.mu.Unlock()
+		return false
+	}
+	e.taskTextBytes += textBytes
+	e.queues[key] = append(e.queues[key], sessionTask{text: taskText, prepare: prepare, run: task})
+	if e.running[key] {
+		e.mu.Unlock()
+		return true
+	}
+	e.running[key] = true
+	e.wg.Add(1)
+	e.mu.Unlock()
+	go e.run(key)
+	return true
+}
+
+func (e *sessionExecutor) releaseTaskText(textBytes int) {
+	e.mu.Lock()
+	e.taskTextBytes -= textBytes
+	e.mu.Unlock()
+}
+
+func (e *sessionExecutor) pendingTaskTextBytes() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.taskTextBytes
+}
+
+func (e *sessionExecutor) run(key string) {
+	defer e.wg.Done()
+	for {
+		e.mu.Lock()
+		queue := e.queues[key]
+		if len(queue) == 0 {
+			delete(e.queues, key)
+			delete(e.running, key)
+			e.mu.Unlock()
+			return
+		}
+		task := queue[0]
+		queue[0] = sessionTask{}
+		e.queues[key] = queue[1:]
+		e.mu.Unlock()
+		func() {
+			defer e.releaseTaskText(len(task.text))
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					log.Printf("session %q task panic: %v", key, recovered)
+				}
+			}()
+			if task.prepare != nil {
+				task.prepare(task.text)
+			}
+			e.tokens <- struct{}{}
+			defer func() { <-e.tokens }()
+			task.run(task.text)
+		}()
+	}
+}
+
+func (e *sessionExecutor) shutdown(ctx context.Context) error {
+	e.stopAccepting()
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *sessionExecutor) stopAccepting() {
+	e.mu.Lock()
+	e.stopped = true
+	e.mu.Unlock()
+}
+
+type dedupeDecision int
+
+const (
+	dedupeAccepted dedupeDecision = iota
+	dedupeDuplicate
+	dedupeFull
+)
+
+type dedupeEntry struct {
+	expires   time.Time
+	completed bool
+}
+
+type messageDeduper struct {
+	mu      sync.Mutex
+	entries map[string]dedupeEntry
+	now     func() time.Time
+}
+
+func newMessageDeduper() *messageDeduper {
+	return &messageDeduper{entries: make(map[string]dedupeEntry), now: time.Now}
+}
+
+func (d *messageDeduper) begin(messageID string) dedupeDecision {
+	if messageID == "" {
+		return dedupeAccepted
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.now()
+	for key, entry := range d.entries {
+		if !entry.expires.After(now) {
+			delete(d.entries, key)
+		}
+	}
+	if _, exists := d.entries[messageID]; exists {
+		return dedupeDuplicate
+	}
+	if len(d.entries) >= messageDedupeMaxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for key, entry := range d.entries {
+			if entry.completed && (oldestKey == "" || entry.expires.Before(oldest)) {
+				oldestKey = key
+				oldest = entry.expires
+			}
+		}
+		if oldestKey == "" {
+			return dedupeFull
+		}
+		delete(d.entries, oldestKey)
+	}
+	d.entries[messageID] = dedupeEntry{expires: now.Add(messageDedupeTTL)}
+	return dedupeAccepted
+}
+
+func (d *messageDeduper) complete(messageID string) {
+	if messageID == "" {
+		return
+	}
+	d.mu.Lock()
+	if _, exists := d.entries[messageID]; exists {
+		d.entries[messageID] = dedupeEntry{expires: d.now().Add(messageDedupeTTL), completed: true}
+	}
+	d.mu.Unlock()
+}
+
+func (d *messageDeduper) abort(messageID string) {
+	if messageID == "" {
+		return
+	}
+	d.mu.Lock()
+	delete(d.entries, messageID)
+	d.mu.Unlock()
 }
 
 type openAIClient struct {
@@ -219,7 +1011,7 @@ type completionRequest struct {
 	Model       string        `json:"model"`
 	Messages    []chatMessage `json:"messages"`
 	MaxTokens   int           `json:"max_tokens,omitempty"`
-	Temperature float64       `json:"temperature,omitempty"`
+	Temperature float64       `json:"temperature"`
 }
 
 type completionResponse struct {
@@ -272,11 +1064,14 @@ func (c *openAIClient) complete(ctx context.Context, messages []chatMessage) (st
 			lastErr = err
 			continue
 		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModelResponseBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			continue
+		}
+		if len(data) > maxModelResponseBytes {
+			return "", fmt.Errorf("%w: limit=%d", errModelResponseTooLarge, maxModelResponseBytes)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("model HTTP %d", resp.StatusCode)
@@ -295,23 +1090,34 @@ func (c *openAIClient) complete(ctx context.Context, messages []chatMessage) (st
 		if len(decoded.Choices) == 0 || strings.TrimSpace(decoded.Choices[0].Message.Content) == "" {
 			return "", errors.New("model returned an empty response")
 		}
-		return strings.TrimSpace(decoded.Choices[0].Message.Content), nil
+		reply := strings.TrimSpace(decoded.Choices[0].Message.Content)
+		if len(reply) > maxFinalTextBytes {
+			return "", fmt.Errorf("%w: got=%d limit=%d", errModelReplyTooLarge, len(reply), maxFinalTextBytes)
+		}
+		return reply, nil
 	}
 	return "", lastErr
 }
 
 type service struct {
-	cfg       *config
-	appSecret string
-	verify    string
-	encrypt   string
-	model     *openAIClient
-	sessions  *sessionStore
-	http      *http.Client
-	tokenMu   sync.Mutex
-	token     string
-	tokenTill time.Time
-	tlsConfig *tls.Config
+	cfg         *config
+	ctx         context.Context
+	admissionMu sync.Mutex
+	appSecret   string
+	verify      string
+	encrypt     string
+	botOpenID   string
+	model       *openAIClient
+	sessions    *sessionStore
+	executor    *sessionExecutor
+	deduper     *messageDeduper
+	outbox      *diskOutbox
+	http        *http.Client
+	deliveryMu  sync.Mutex
+	tokenMu     sync.Mutex
+	token       string
+	tokenTill   time.Time
+	tlsConfig   *tls.Config
 }
 
 func messageText(raw string) string {
@@ -326,21 +1132,50 @@ func messageText(raw string) string {
 
 type mentionEvent struct {
 	Key string `json:"key"`
+	ID  struct {
+		OpenID string `json:"open_id"`
+	} `json:"id"`
 }
 
 func stripMentions(text string, mentions []mentionEvent) string {
 	for _, mention := range mentions {
 		if mention.Key != "" {
-			text = strings.ReplaceAll(text, mention.Key, "")
+			text = strings.Replace(text, mention.Key, "", 1)
 		}
 	}
 	return strings.TrimSpace(text)
 }
 
-func (s *service) sendText(ctx context.Context, chatID, text string) error {
-	token, err := s.tenantToken(ctx)
-	if err != nil {
-		return err
+func mentionsOpenID(mentions []mentionEvent, openID string) bool {
+	if openID == "" {
+		return false
+	}
+	for _, mention := range mentions {
+		if mention.ID.OpenID == openID {
+			return true
+		}
+	}
+	return false
+}
+
+func messageUUID(messageID string) string {
+	if messageID == "" {
+		return fmt.Sprintf("p1f-%d", time.Now().UnixNano())
+	}
+	digest := sha256.Sum256([]byte(messageID))
+	return fmt.Sprintf("p1f-%x", digest[:16])
+}
+
+func deliveryBinding(messageID string) p1fws.Delivery {
+	if messageID == "" {
+		return p1fws.Delivery{}
+	}
+	return p1fws.Delivery{MessageID: messageID, ReplyUUID: messageUUID(messageID)}
+}
+
+func (s *service) sendText(ctx context.Context, chatID, text, messageID string) error {
+	if len(text) > maxFinalTextBytes {
+		return fmt.Errorf("%w: got=%d limit=%d", errFinalTextTooLarge, len(text), maxFinalTextBytes)
 	}
 	payload, err := json.Marshal(map[string]string{"text": text})
 	if err != nil {
@@ -350,41 +1185,80 @@ func (s *service) sendText(ctx context.Context, chatID, text string) error {
 		"receive_id": chatID,
 		"msg_type":   "text",
 		"content":    string(payload),
-		"uuid":       fmt.Sprintf("p1f-%d", time.Now().UnixNano()),
+		"uuid":       messageUUID(messageID),
 	})
 	if err != nil {
 		return err
 	}
 	endpoint := s.apiDomain() + "/open-apis/im/v1/messages?receive_id_type=chat_id"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if err != nil {
-		return err
-	}
-	var result struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || result.Code != 0 {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		token, err := s.tenantToken(ctx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := s.http.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		var result struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		decodeErr := json.Unmarshal(data, &result)
+		retryableHTTP := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		if decodeErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && result.Code == 0 {
+			return nil
+		}
+		if retryableHTTP {
+			if decodeErr == nil {
+				lastErr = fmt.Errorf("feishu HTTP=%d code=%d msg=%s", resp.StatusCode, result.Code, result.Msg)
+				if result.Code == 99991663 {
+					s.invalidateToken()
+				}
+			} else {
+				lastErr = fmt.Errorf("feishu HTTP=%d", resp.StatusCode)
+			}
+			if attempt < 2 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Duration(1<<attempt) * 200 * time.Millisecond):
+				}
+			}
+			continue
+		}
+		if decodeErr != nil {
+			return decodeErr
+		}
+		lastErr = fmt.Errorf("feishu HTTP=%d code=%d msg=%s", resp.StatusCode, result.Code, result.Msg)
 		if result.Code == 99991663 {
 			s.invalidateToken()
+			continue
 		}
-		return fmt.Errorf("feishu HTTP=%d code=%d msg=%s", resp.StatusCode, result.Code, result.Msg)
+		return lastErr
 	}
-	return nil
+	if lastErr == nil {
+		return errors.New("feishu send failed without an error")
+	}
+	return lastErr
 }
 
 func (s *service) apiDomain() string {
@@ -449,6 +1323,49 @@ func (s *service) tenantToken(ctx context.Context) (string, error) {
 	return s.token, nil
 }
 
+func (s *service) fetchBotOpenID(ctx context.Context) error {
+	token, err := s.tenantToken(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		s.apiDomain()+"/open-apis/bot/v3/info", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Bot  struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || result.Code != 0 {
+		if result.Code == 99991663 {
+			s.invalidateToken()
+		}
+		return fmt.Errorf("feishu bot info HTTP=%d code=%d msg=%s", resp.StatusCode, result.Code, result.Msg)
+	}
+	if result.Bot.OpenID == "" {
+		return errors.New("feishu bot info returned an empty open_id")
+	}
+	s.botOpenID = result.Bot.OpenID
+	return nil
+}
+
 type feishuEvent struct {
 	Header struct {
 		EventType string `json:"event_type"`
@@ -461,6 +1378,7 @@ type feishuEvent struct {
 			} `json:"sender_id"`
 		} `json:"sender"`
 		Message struct {
+			MessageID   string         `json:"message_id"`
 			MessageType string         `json:"message_type"`
 			ChatType    string         `json:"chat_type"`
 			ChatID      string         `json:"chat_id"`
@@ -470,63 +1388,1178 @@ type feishuEvent struct {
 	} `json:"event"`
 }
 
-func (s *service) handlePayload(_ context.Context, payload []byte) error {
-	if s.encrypt != "" {
-		return errors.New("encrypt_key is not supported by the P1F minimal runtime")
+type routedMessage struct {
+	messageID  string
+	chatID     string
+	sessionKey string
+	text       string
+}
+
+type outboxState string
+
+const (
+	outboxReceived  outboxState = "received"
+	outboxAnswered  outboxState = "answered"
+	outboxDelivered outboxState = "delivered"
+)
+
+type outboxEntry struct {
+	Version        int             `json:"version"`
+	State          outboxState     `json:"state"`
+	Order          uint64          `json:"order,omitempty"`
+	MessageID      string          `json:"message_id"`
+	ReplyUUID      string          `json:"reply_uuid"`
+	ACKStatus      p1fws.ACKStatus `json:"ack_status"`
+	ChatID         string          `json:"chat_id,omitempty"`
+	SessionKey     string          `json:"session_key,omitempty"`
+	Text           []byte          `json:"text,omitempty"`
+	Answer         []byte          `json:"answer,omitempty"`
+	PersistHistory bool            `json:"persist_history,omitempty"`
+	DeliveredAt    int64           `json:"delivered_at_unix_nano,omitempty"`
+	ExpiresAt      int64           `json:"expires_at_unix_nano,omitempty"`
+}
+
+type outboxRecord struct {
+	fileName string
+	size     int64
+	charge   int64
+	order    uint64
+	state    outboxState
+}
+
+type diskOutbox struct {
+	mu                  sync.Mutex
+	dir                 string
+	maxEntries          int
+	maxBytes            int64
+	maxEntryBytes       int64
+	totalBytes          int64
+	chargedBytes        int64
+	deliveredBytes      int64
+	activeCount         int
+	deliveredCount      int
+	maxDeliveredEntries int
+	maxDeliveredBytes   int64
+	deliveredTTL        time.Duration
+	now                 func() time.Time
+	nextOrder           uint64
+	records             map[string]outboxRecord
+}
+
+func outboxFileName(messageID string) string {
+	digest := sha256.Sum256([]byte(messageID))
+	return fmt.Sprintf("%x.json", digest[:])
+}
+
+func validOutboxFileName(name string) bool {
+	if len(name) != sha256.Size*2+len(".json") || !strings.HasSuffix(name, ".json") {
+		return false
 	}
-	var event feishuEvent
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
+	_, err := hex.DecodeString(strings.TrimSuffix(name, ".json"))
+	return err == nil
+}
+
+func validOutboxTempName(name string) bool {
+	const prefix = ".tmp-"
+	if !strings.HasPrefix(name, prefix) {
+		return false
 	}
-	if event.Header.EventType != "im.message.receive_v1" {
-		return nil
+	rest := strings.TrimPrefix(name, prefix)
+	if len(rest) <= sha256.Size*2 || rest[sha256.Size*2] != '-' {
+		return false
 	}
-	if s.verify != "" && event.Header.Token != s.verify {
-		return errors.New("feishu verification token mismatch")
+	_, err := hex.DecodeString(rest[:sha256.Size*2])
+	return err == nil
+}
+
+func validACKStatus(status p1fws.ACKStatus) bool {
+	switch status {
+	case p1fws.ACKPending, p1fws.ACKSucceeded, p1fws.ACKFailed:
+		return true
+	default:
+		return false
 	}
-	message := event.Event.Message
-	if message.MessageType != "text" {
-		return nil
+}
+
+func normalizeOutboxEntry(entry *outboxEntry) {
+	if entry.ReplyUUID == "" && entry.MessageID != "" {
+		entry.ReplyUUID = messageUUID(entry.MessageID)
 	}
-	chatType := message.ChatType
-	if chatType != "p2p" && len(message.Mentions) == 0 {
-		return nil
+	if entry.ACKStatus == "" {
+		entry.ACKStatus = p1fws.ACKPending
 	}
-	chatID := message.ChatID
-	if chatID == "" {
-		return nil
+}
+
+func validateOutboxEntry(entry outboxEntry) error {
+	if entry.Version != outboxVersion {
+		return fmt.Errorf("unknown outbox version %d", entry.Version)
 	}
-	text := stripMentions(messageText(message.Content), message.Mentions)
-	if text == "" {
-		return nil
+	if entry.MessageID == "" || len(entry.MessageID) > maxOutboxIDBytes {
+		return errors.New("outbox message_id is empty or oversized")
 	}
-	sessionKey := chatID
-	if chatType == "p2p" {
-		senderID := event.Event.Sender.SenderID.OpenID
-		if senderID != "" {
-			sessionKey = "p2p:" + senderID
+	if entry.ReplyUUID != messageUUID(entry.MessageID) {
+		return errors.New("outbox reply UUID does not match message_id")
+	}
+	if !validACKStatus(entry.ACKStatus) {
+		return fmt.Errorf("invalid outbox ACK status %q", entry.ACKStatus)
+	}
+	switch entry.State {
+	case outboxReceived:
+		if entry.Order == 0 {
+			return errors.New("received outbox order must be non-zero")
 		}
-	} else {
-		sessionKey = "group:" + chatID
+		if entry.ChatID == "" || len(entry.ChatID) > maxOutboxIDBytes ||
+			entry.SessionKey == "" || len(entry.SessionKey) > maxOutboxIDBytes ||
+			len(entry.Text) == 0 || len(entry.Text) > maxIncomingTextBytes || !utf8.Valid(entry.Text) {
+			return errors.New("received outbox routing or text is empty, invalid, or oversized")
+		}
+		if len(entry.Answer) != 0 || entry.PersistHistory {
+			return errors.New("received outbox entry contains answered fields")
+		}
+		if entry.DeliveredAt != 0 || entry.ExpiresAt != 0 {
+			return errors.New("received outbox entry contains tombstone times")
+		}
+	case outboxAnswered:
+		if entry.Order == 0 {
+			return errors.New("answered outbox order must be non-zero")
+		}
+		if entry.ChatID == "" || len(entry.ChatID) > maxOutboxIDBytes ||
+			entry.SessionKey == "" || len(entry.SessionKey) > maxOutboxIDBytes ||
+			len(entry.Text) == 0 || len(entry.Text) > maxIncomingTextBytes || !utf8.Valid(entry.Text) {
+			return errors.New("answered outbox routing or text is empty, invalid, or oversized")
+		}
+		if len(entry.Answer) == 0 || len(entry.Answer) > maxFinalTextBytes || !utf8.Valid(entry.Answer) {
+			return errors.New("answered outbox entry has an invalid answer")
+		}
+		if entry.DeliveredAt != 0 || entry.ExpiresAt != 0 {
+			return errors.New("answered outbox entry contains tombstone times")
+		}
+	case outboxDelivered:
+		if entry.Order != 0 {
+			return errors.New("delivered tombstone must not retain outbox order")
+		}
+		if entry.ChatID != "" || entry.SessionKey != "" || len(entry.Text) != 0 ||
+			len(entry.Answer) != 0 || entry.PersistHistory {
+			return errors.New("delivered tombstone contains message body or routing data")
+		}
+		if entry.DeliveredAt <= 0 || entry.ExpiresAt <= entry.DeliveredAt {
+			return errors.New("delivered tombstone has invalid lifetime")
+		}
+	default:
+		return fmt.Errorf("unknown outbox state %q", entry.State)
 	}
-	go s.answer(chatID, sessionKey, text)
 	return nil
 }
 
-func (s *service) answer(chatID, sessionKey, userText string) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
-	defer cancel()
-	messages := s.sessions.messages(sessionKey, s.model.systemPrompt, userText)
-	reply, err := s.model.complete(ctx, messages)
+func marshalOutboxEntry(entry outboxEntry, maxBytes int64) ([]byte, error) {
+	normalizeOutboxEntry(&entry)
+	if err := validateOutboxEntry(entry); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(entry)
 	if err != nil {
-		log.Printf("model request failed: %v", err)
-		reply = "模型暂时不可用，请稍后再试。"
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("outbox entry exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func outboxEntryCharge(entry outboxEntry, size, maxEntryBytes int64) (int64, error) {
+	if entry.State == outboxAnswered || entry.State == outboxDelivered {
+		return size, nil
+	}
+	worstAnswered := entry
+	worstAnswered.State = outboxAnswered
+	worstAnswered.Answer = make([]byte, maxFinalTextBytes)
+	worstAnswered.PersistHistory = true
+	data, err := marshalOutboxEntry(worstAnswered, maxEntryBytes)
+	if err != nil {
+		return 0, fmt.Errorf("reserve worst-case outbox answer: %w", err)
+	}
+	return int64(len(data)), nil
+}
+
+func decodeOutboxEntry(data []byte) (outboxEntry, error) {
+	var entry outboxEntry
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&entry); err != nil {
+		return outboxEntry{}, err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("multiple JSON values")
+		}
+		return outboxEntry{}, fmt.Errorf("trailing outbox JSON: %w", err)
+	}
+	normalizeOutboxEntry(&entry)
+	if err := validateOutboxEntry(entry); err != nil {
+		return outboxEntry{}, err
+	}
+	return entry, nil
+}
+
+func newDiskOutbox(stateDir string) (*diskOutbox, error) {
+	return newDiskOutboxWithLimits(
+		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+	)
+}
+
+func newDiskOutboxWithLimits(
+	stateDir string,
+	maxEntries int,
+	maxBytes, maxEntryBytes int64,
+) (*diskOutbox, error) {
+	return newDiskOutboxWithAllLimits(
+		stateDir, maxEntries, maxBytes, maxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, deliveredTombstoneTTL, time.Now,
+	)
+}
+
+func newDiskOutboxWithAllLimits(
+	stateDir string,
+	maxEntries int,
+	maxBytes, maxEntryBytes int64,
+	maxDelivered int,
+	maxDeliveredBytes int64,
+	deliveredTTL time.Duration,
+	now func() time.Time,
+) (*diskOutbox, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, errors.New("runtime state_dir is required for the P1F outbox")
+	}
+	if maxEntries <= 0 || maxBytes <= 0 || maxEntryBytes <= 0 || maxEntryBytes >= maxBytes ||
+		maxDelivered <= 0 || maxDeliveredBytes <= 0 || deliveredTTL <= 0 || now == nil {
+		return nil, errors.New("invalid outbox limits")
+	}
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return nil, fmt.Errorf("create runtime state directory: %w", err)
+	}
+	directory := filepath.Join(stateDir, outboxDirectoryName)
+	if err := os.Mkdir(directory, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create outbox directory: %w", err)
+	}
+	info, err := os.Lstat(directory)
+	if err != nil {
+		return nil, fmt.Errorf("inspect outbox directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, errors.New("outbox path must be a real directory")
+	}
+	if info.Mode().Perm() != 0700 {
+		return nil, fmt.Errorf("outbox directory permissions are %04o, want 0700", info.Mode().Perm())
+	}
+	outbox := &diskOutbox{
+		dir: directory, maxEntries: maxEntries, maxBytes: maxBytes,
+		maxEntryBytes: maxEntryBytes, nextOrder: 1,
+		maxDeliveredEntries: maxDelivered, maxDeliveredBytes: maxDeliveredBytes,
+		deliveredTTL: deliveredTTL, now: now, records: make(map[string]outboxRecord),
+	}
+	if err := outbox.scanLocked(); err != nil {
+		return nil, err
+	}
+	return outbox, nil
+}
+
+func syncDirectory(directory string) error {
+	fd, err := syscall.Open(directory,
+		syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), directory)
+	if file == nil {
+		syscall.Close(fd)
+		return errors.New("wrap outbox directory descriptor")
+	}
+	defer file.Close()
+	return file.Sync()
+}
+
+func (o *diskOutbox) openVerifiedFileLocked(fileName string, allowEmpty bool) (*os.File, os.FileInfo, error) {
+	path := filepath.Join(o.dir, fileName)
+	fd, err := syscall.Open(path,
+		syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open outbox file %q without following links: %w", fileName, err)
+	}
+	file := os.NewFile(uintptr(fd), path)
+	if file == nil {
+		syscall.Close(fd)
+		return nil, nil, errors.New("wrap outbox file descriptor")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, fmt.Errorf("stat outbox file %q: %w", fileName, err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok {
+		file.Close()
+		return nil, nil, fmt.Errorf("outbox file %q is not regular", fileName)
+	}
+	if info.Mode().Perm() != 0600 {
+		file.Close()
+		return nil, nil, fmt.Errorf("outbox file %q permissions are %04o, want 0600", fileName, info.Mode().Perm())
+	}
+	if stat.Nlink != 1 {
+		file.Close()
+		return nil, nil, fmt.Errorf("outbox file %q link count is %d, want 1", fileName, stat.Nlink)
+	}
+	if (!allowEmpty && info.Size() == 0) || info.Size() < 0 || info.Size() > o.maxEntryBytes {
+		file.Close()
+		return nil, nil, fmt.Errorf("outbox file %q size %d is invalid for limit %d", fileName, info.Size(), o.maxEntryBytes)
+	}
+	return file, info, nil
+}
+
+func (o *diskOutbox) loadFileLocked(fileName string) (outboxEntry, int64, error) {
+	file, info, err := o.openVerifiedFileLocked(fileName, false)
+	if err != nil {
+		return outboxEntry{}, 0, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, o.maxEntryBytes+1))
+	if err != nil {
+		return outboxEntry{}, 0, fmt.Errorf("read outbox file %q: %w", fileName, err)
+	}
+	if int64(len(data)) > o.maxEntryBytes {
+		return outboxEntry{}, 0, fmt.Errorf("outbox file %q exceeds %d bytes", fileName, o.maxEntryBytes)
+	}
+	entry, err := decodeOutboxEntry(data)
+	if err != nil {
+		return outboxEntry{}, 0, fmt.Errorf("decode outbox file %q: %w", fileName, err)
+	}
+	if outboxFileName(entry.MessageID) != fileName {
+		return outboxEntry{}, 0, fmt.Errorf("outbox file %q does not match message_id", fileName)
+	}
+	return entry, info.Size(), nil
+}
+
+func (o *diskOutbox) scanLocked() error {
+	directoryEntries, err := os.ReadDir(o.dir)
+	if err != nil {
+		return fmt.Errorf("scan outbox directory: %w", err)
+	}
+	orders := make(map[uint64]string)
+	removedFile := false
+	for _, directoryEntry := range directoryEntries {
+		fileName := directoryEntry.Name()
+		if validOutboxTempName(fileName) {
+			file, _, err := o.openVerifiedFileLocked(fileName, true)
+			if err != nil {
+				return fmt.Errorf("reject unsafe outbox temp file: %w", err)
+			}
+			file.Close()
+			if err := os.Remove(filepath.Join(o.dir, fileName)); err != nil {
+				return fmt.Errorf("remove stale outbox temp file %q: %w", fileName, err)
+			}
+			removedFile = true
+			continue
+		}
+		if !validOutboxFileName(fileName) {
+			return fmt.Errorf("unknown outbox file %q", fileName)
+		}
+		entry, size, err := o.loadFileLocked(fileName)
+		if err != nil {
+			return err
+		}
+		if entry.State == outboxDelivered && o.now().UnixNano() >= entry.ExpiresAt {
+			if err := os.Remove(filepath.Join(o.dir, fileName)); err != nil {
+				return fmt.Errorf("remove expired delivered tombstone %q: %w", fileName, err)
+			}
+			removedFile = true
+			continue
+		}
+		if _, exists := o.records[entry.MessageID]; exists {
+			return fmt.Errorf("duplicate outbox message_id %q", entry.MessageID)
+		}
+		if entry.State != outboxDelivered {
+			if previous, exists := orders[entry.Order]; exists {
+				return fmt.Errorf("duplicate outbox order %d in %q and %q", entry.Order, previous, fileName)
+			}
+			orders[entry.Order] = fileName
+		}
+		charge, err := outboxEntryCharge(entry, size, o.maxEntryBytes)
+		if err != nil {
+			return fmt.Errorf("charge outbox file %q: %w", fileName, err)
+		}
+		o.records[entry.MessageID] = outboxRecord{
+			fileName: fileName, size: size, charge: charge, order: entry.Order, state: entry.State,
+		}
+		if entry.State == outboxDelivered {
+			if size > maxDeliveredTombstoneBytes {
+				return fmt.Errorf("delivered tombstone %q exceeds %d bytes", fileName, maxDeliveredTombstoneBytes)
+			}
+			o.deliveredCount++
+			o.deliveredBytes += size
+			if o.deliveredCount > o.maxDeliveredEntries || o.deliveredBytes > o.maxDeliveredBytes {
+				return fmt.Errorf("%w while scanning: entries=%d bytes=%d",
+					errDeliveredFull, o.deliveredCount, o.deliveredBytes)
+			}
+		} else {
+			o.activeCount++
+			o.totalBytes += size
+			o.chargedBytes += charge
+			if o.activeCount > o.maxEntries || o.totalBytes > o.maxBytes-o.maxEntryBytes ||
+				o.chargedBytes > o.maxBytes-o.maxEntryBytes {
+				return fmt.Errorf("%w while scanning: entries=%d bytes=%d charged=%d",
+					errOutboxFull, o.activeCount, o.totalBytes, o.chargedBytes)
+			}
+			if entry.Order == ^uint64(0) {
+				return errors.New("outbox order exhausted")
+			}
+			if entry.Order >= o.nextOrder {
+				o.nextOrder = entry.Order + 1
+			}
+		}
+	}
+	if removedFile {
+		if err := syncDirectory(o.dir); err != nil {
+			return fmt.Errorf("sync outbox after temp cleanup: %w", err)
+		}
+	}
+	return nil
+}
+
+func (o *diskOutbox) writeEntryLocked(entry outboxEntry) error {
+	data, err := marshalOutboxEntry(entry, o.maxEntryBytes)
+	if err != nil {
+		return err
+	}
+	oldRecord, exists := o.records[entry.MessageID]
+	newCharge, err := outboxEntryCharge(entry, int64(len(data)), o.maxEntryBytes)
+	if err != nil {
+		return err
+	}
+	projectedActiveCount := o.activeCount
+	projectedActiveBytes := o.totalBytes
+	projectedCharge := o.chargedBytes
+	projectedDeliveredCount := o.deliveredCount
+	projectedDeliveredBytes := o.deliveredBytes
+	if exists {
+		if oldRecord.state == outboxDelivered {
+			projectedDeliveredCount--
+			projectedDeliveredBytes -= oldRecord.size
+		} else {
+			projectedActiveCount--
+			projectedActiveBytes -= oldRecord.size
+			projectedCharge -= oldRecord.charge
+		}
+	}
+	if entry.State == outboxDelivered {
+		if len(data) > maxDeliveredTombstoneBytes {
+			return fmt.Errorf("delivered tombstone exceeds %d bytes", maxDeliveredTombstoneBytes)
+		}
+		if projectedDeliveredBytes+int64(len(data)) > o.maxDeliveredBytes {
+			return fmt.Errorf("%w: atomic write bytes=%d limit=%d",
+				errDeliveredFull, projectedDeliveredBytes+int64(len(data)), o.maxDeliveredBytes)
+		}
+		projectedDeliveredCount++
+		projectedDeliveredBytes += int64(len(data))
 	} else {
-		s.sessions.append(sessionKey, userText, reply)
+		if projectedActiveBytes+int64(len(data)) > o.maxBytes {
+			return fmt.Errorf("%w: atomic write bytes=%d limit=%d",
+				errOutboxFull, projectedActiveBytes+int64(len(data)), o.maxBytes)
+		}
+		projectedActiveCount++
+		projectedActiveBytes += int64(len(data))
+		projectedCharge += newCharge
 	}
-	if err := s.sendText(ctx, chatID, reply); err != nil {
-		log.Printf("feishu send failed: %v", err)
+	committedLimit := o.maxBytes - o.maxEntryBytes
+	if projectedActiveCount > o.maxEntries || projectedActiveBytes > committedLimit ||
+		projectedCharge > committedLimit {
+		return fmt.Errorf("%w: reserved bytes=%d limit=%d", errOutboxFull, projectedCharge, committedLimit)
 	}
+	if projectedDeliveredCount > o.maxDeliveredEntries || projectedDeliveredBytes > o.maxDeliveredBytes {
+		return fmt.Errorf("%w: entries=%d bytes=%d", errDeliveredFull,
+			projectedDeliveredCount, projectedDeliveredBytes)
+	}
+
+	fileName := outboxFileName(entry.MessageID)
+	temp, err := os.CreateTemp(o.dir, ".tmp-"+strings.TrimSuffix(fileName, ".json")+"-")
+	if err != nil {
+		return fmt.Errorf("create outbox temp file: %w", err)
+	}
+	tempName := temp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			temp.Close()
+			_ = os.Remove(tempName)
+		}
+	}()
+	if err := temp.Chmod(0600); err != nil {
+		return fmt.Errorf("chmod outbox temp file: %w", err)
+	}
+	if _, err := io.Copy(temp, bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("write outbox temp file: %w", err)
+	}
+	if err := temp.Sync(); err != nil {
+		return fmt.Errorf("sync outbox temp file: %w", err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("close outbox temp file: %w", err)
+	}
+	if err := os.Rename(tempName, filepath.Join(o.dir, fileName)); err != nil {
+		return fmt.Errorf("replace outbox entry: %w", err)
+	}
+	renamed = true
+	if exists {
+		if oldRecord.state == outboxDelivered {
+			o.deliveredCount--
+			o.deliveredBytes -= oldRecord.size
+		} else {
+			o.activeCount--
+			o.totalBytes -= oldRecord.size
+			o.chargedBytes -= oldRecord.charge
+		}
+	}
+	newRecord := outboxRecord{
+		fileName: fileName, size: int64(len(data)), charge: newCharge,
+		order: entry.Order, state: entry.State,
+	}
+	o.records[entry.MessageID] = newRecord
+	if entry.State == outboxDelivered {
+		o.deliveredCount++
+		o.deliveredBytes += newRecord.size
+	} else {
+		o.activeCount++
+		o.totalBytes += newRecord.size
+		o.chargedBytes += newRecord.charge
+	}
+	if err := syncDirectory(o.dir); err != nil {
+		return fmt.Errorf("sync outbox directory: %w", err)
+	}
+	return nil
+}
+
+func (o *diskOutbox) persistReceived(message routedMessage) (outboxEntry, bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if record, exists := o.records[message.messageID]; exists {
+		entry, _, err := o.loadFileLocked(record.fileName)
+		if err != nil {
+			return outboxEntry{}, false, err
+		}
+		if entry.ChatID != message.chatID || entry.SessionKey != message.sessionKey ||
+			!bytes.Equal(entry.Text, []byte(message.text)) {
+			return outboxEntry{}, false, fmt.Errorf("duplicate message_id %q has different content", message.messageID)
+		}
+		return entry, true, nil
+	}
+	if o.nextOrder == 0 || o.nextOrder == ^uint64(0) {
+		return outboxEntry{}, false, errors.New("outbox order exhausted")
+	}
+	entry := outboxEntry{
+		Version: outboxVersion, State: outboxReceived, Order: o.nextOrder,
+		MessageID: message.messageID, ReplyUUID: messageUUID(message.messageID),
+		ACKStatus: p1fws.ACKPending, ChatID: message.chatID,
+		SessionKey: message.sessionKey, Text: []byte(message.text),
+	}
+	err := o.writeEntryLocked(entry)
+	if _, persisted := o.records[message.messageID]; persisted {
+		o.nextOrder++
+	}
+	if err != nil {
+		return outboxEntry{}, false, err
+	}
+	return entry, false, nil
+}
+
+func (o *diskOutbox) load(messageID string) (outboxEntry, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.pruneExpiredDeliveredLocked(o.now()); err != nil {
+		return outboxEntry{}, err
+	}
+	record, exists := o.records[messageID]
+	if !exists {
+		return outboxEntry{}, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, size, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, err
+	}
+	if size != record.size || entry.Order != record.order || entry.State != record.state {
+		return outboxEntry{}, fmt.Errorf("outbox message %q changed outside the runtime", messageID)
+	}
+	return entry, nil
+}
+
+func (o *diskOutbox) markAnswered(messageID, answer string, persistHistory bool) (outboxEntry, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists {
+		return outboxEntry{}, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, err
+	}
+	if entry.State == outboxAnswered {
+		if !bytes.Equal(entry.Answer, []byte(answer)) || entry.PersistHistory != persistHistory {
+			return outboxEntry{}, fmt.Errorf("answered outbox message %q changed", messageID)
+		}
+		return entry, nil
+	}
+	if entry.State != outboxReceived {
+		return outboxEntry{}, fmt.Errorf("outbox message %q cannot transition from %q", messageID, entry.State)
+	}
+	entry.State = outboxAnswered
+	entry.Answer = []byte(answer)
+	entry.PersistHistory = persistHistory
+	if err := o.writeEntryLocked(entry); err != nil {
+		return outboxEntry{}, err
+	}
+	return entry, nil
+}
+
+func (o *diskOutbox) markACK(messageID, replyUUID string, status p1fws.ACKStatus) (bool, error) {
+	if replyUUID != messageUUID(messageID) || !validACKStatus(status) {
+		return false, errors.New("invalid outbox ACK binding")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.pruneExpiredDeliveredLocked(o.now()); err != nil {
+		return false, err
+	}
+	record, exists := o.records[messageID]
+	if !exists {
+		return false, nil
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return false, err
+	}
+	if entry.ReplyUUID != replyUUID {
+		return false, fmt.Errorf("outbox message %q has a different reply UUID", messageID)
+	}
+	if entry.ACKStatus == status {
+		return true, nil
+	}
+	entry.ACKStatus = status
+	if err := o.writeEntryLocked(entry); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (o *diskOutbox) contains(messageID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, exists := o.records[messageID]
+	return exists
+}
+
+func (o *diskOutbox) pruneExpiredDeliveredLocked(now time.Time) error {
+	removed := false
+	for messageID, record := range o.records {
+		if record.state != outboxDelivered {
+			continue
+		}
+		entry, size, err := o.loadFileLocked(record.fileName)
+		if err != nil {
+			return err
+		}
+		if size != record.size || entry.State != outboxDelivered {
+			return fmt.Errorf("delivered tombstone %q changed outside the runtime", messageID)
+		}
+		if now.UnixNano() < entry.ExpiresAt {
+			continue
+		}
+		if err := os.Remove(filepath.Join(o.dir, record.fileName)); err != nil {
+			return fmt.Errorf("remove expired delivered tombstone %q: %w", messageID, err)
+		}
+		delete(o.records, messageID)
+		o.deliveredCount--
+		o.deliveredBytes -= record.size
+		removed = true
+	}
+	if removed {
+		if err := syncDirectory(o.dir); err != nil {
+			return fmt.Errorf("sync expired delivered tombstone cleanup: %w", err)
+		}
+	}
+	return nil
+}
+
+func (o *diskOutbox) delivered(messageID string) (outboxEntry, bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.pruneExpiredDeliveredLocked(o.now()); err != nil {
+		return outboxEntry{}, false, err
+	}
+	record, exists := o.records[messageID]
+	if !exists || record.state != outboxDelivered {
+		return outboxEntry{}, false, nil
+	}
+	entry, size, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, false, err
+	}
+	if size != record.size || entry.State != outboxDelivered {
+		return outboxEntry{}, false, fmt.Errorf("delivered tombstone %q changed outside the runtime", messageID)
+	}
+	return entry, true, nil
+}
+
+func (o *diskOutbox) reserveDeliveredCapacity() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.pruneExpiredDeliveredLocked(o.now()); err != nil {
+		return err
+	}
+	reservedEntries := o.deliveredCount + o.activeCount + 1
+	reservedBytes := o.deliveredBytes + int64(o.activeCount+1)*maxDeliveredTombstoneBytes
+	if reservedEntries > o.maxDeliveredEntries || reservedBytes > o.maxDeliveredBytes {
+		return fmt.Errorf("%w: reserved entries=%d bytes=%d", errDeliveredFull,
+			reservedEntries, reservedBytes)
+	}
+	return nil
+}
+
+func (o *diskOutbox) validateDeliveredReservations() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.pruneExpiredDeliveredLocked(o.now()); err != nil {
+		return err
+	}
+	reservedEntries := o.deliveredCount + o.activeCount
+	reservedBytes := o.deliveredBytes + int64(o.activeCount)*maxDeliveredTombstoneBytes
+	if reservedEntries > o.maxDeliveredEntries || reservedBytes > o.maxDeliveredBytes {
+		return fmt.Errorf("%w: recovered entries=%d bytes=%d", errDeliveredFull,
+			reservedEntries, reservedBytes)
+	}
+	return nil
+}
+
+func (o *diskOutbox) markDelivered(messageID, replyUUID string) (bool, error) {
+	if replyUUID != messageUUID(messageID) {
+		return false, errors.New("invalid delivered tombstone reply UUID")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.pruneExpiredDeliveredLocked(o.now()); err != nil {
+		return false, err
+	}
+	record, exists := o.records[messageID]
+	if !exists {
+		return false, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return false, err
+	}
+	if entry.ReplyUUID != replyUUID {
+		return false, fmt.Errorf("outbox message %q has a different reply UUID", messageID)
+	}
+	if entry.State == outboxDelivered {
+		return false, nil
+	}
+	if entry.State != outboxAnswered {
+		return false, fmt.Errorf("outbox message %q cannot become delivered from %q", messageID, entry.State)
+	}
+	now := o.now()
+	tombstone := outboxEntry{
+		Version: outboxVersion, State: outboxDelivered,
+		MessageID: messageID, ReplyUUID: replyUUID, ACKStatus: entry.ACKStatus,
+		DeliveredAt: now.UnixNano(), ExpiresAt: now.Add(o.deliveredTTL).UnixNano(),
+	}
+	if err := o.writeEntryLocked(tombstone); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (o *diskOutbox) removeState(messageID string, expectedState outboxState) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists {
+		return nil
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return err
+	}
+	if entry.State != expectedState {
+		return fmt.Errorf("outbox message %q is %q, want %q", messageID, entry.State, expectedState)
+	}
+	if err := os.Remove(filepath.Join(o.dir, record.fileName)); err != nil {
+		return fmt.Errorf("remove outbox message %q: %w", messageID, err)
+	}
+	delete(o.records, messageID)
+	if record.state == outboxDelivered {
+		o.deliveredCount--
+		o.deliveredBytes -= record.size
+	} else {
+		o.activeCount--
+		o.totalBytes -= record.size
+		o.chargedBytes -= record.charge
+	}
+	if err := syncDirectory(o.dir); err != nil {
+		return fmt.Errorf("sync delivered outbox removal: %w", err)
+	}
+	return nil
+}
+
+func (o *diskOutbox) removeAnswered(messageID string) error {
+	return o.removeState(messageID, outboxAnswered)
+}
+
+func (o *diskOutbox) pendingMessageIDs() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	result := make([]string, 0, o.activeCount)
+	for messageID, record := range o.records {
+		if record.state == outboxDelivered {
+			continue
+		}
+		result = append(result, messageID)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		left := o.records[result[i]]
+		right := o.records[result[j]]
+		if left.order != right.order {
+			return left.order < right.order
+		}
+		return left.fileName < right.fileName
+	})
+	return result
+}
+
+func (o *diskOutbox) stats() (int, int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.activeCount, o.totalBytes
+}
+
+func (o *diskOutbox) deliveredStats() (int, int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.deliveredCount, o.deliveredBytes
+}
+
+func routeFeishuMessage(event feishuEvent, botOpenID string) (routedMessage, bool) {
+	message := event.Event.Message
+	if message.MessageType != "text" || message.ChatID == "" || len(message.ChatID) > maxOutboxIDBytes {
+		return routedMessage{}, false
+	}
+
+	sessionKey := ""
+	switch message.ChatType {
+	case "p2p":
+		senderID := event.Event.Sender.SenderID.OpenID
+		if senderID != "" {
+			sessionKey = "p2p:" + senderID
+		} else {
+			sessionKey = message.ChatID
+		}
+	case "group":
+		if !mentionsOpenID(message.Mentions, botOpenID) {
+			return routedMessage{}, false
+		}
+		sessionKey = "group:" + message.ChatID
+	default:
+		return routedMessage{}, false
+	}
+
+	text := stripMentions(messageText(message.Content), message.Mentions)
+	if text == "" || len(text) > maxIncomingTextBytes ||
+		len(message.MessageID) > maxOutboxIDBytes || len(sessionKey) > maxOutboxIDBytes {
+		return routedMessage{}, false
+	}
+	return routedMessage{
+		messageID: message.MessageID, chatID: message.ChatID,
+		sessionKey: sessionKey, text: text,
+	}, true
+}
+
+func (s *service) handlePayload(ctx context.Context, payload []byte) error {
+	_, err := s.handlePayloadDelivery(ctx, payload)
+	return err
+}
+
+func (s *service) handlePayloadDelivery(ctx context.Context, payload []byte) (p1fws.Delivery, error) {
+	if err := ctx.Err(); err != nil {
+		return p1fws.Delivery{}, err
+	}
+	if s.encrypt != "" {
+		return p1fws.Delivery{}, errors.New("encrypt_key is not supported by the P1F minimal runtime")
+	}
+	var event feishuEvent
+	if err := json.Unmarshal(payload, &event); err != nil {
+		return p1fws.Delivery{}, err
+	}
+	if event.Header.EventType != "im.message.receive_v1" {
+		return p1fws.Delivery{}, nil
+	}
+	if s.verify != "" && event.Header.Token != s.verify {
+		return p1fws.Delivery{}, errors.New("feishu verification token mismatch")
+	}
+	message, ok := routeFeishuMessage(event, s.botOpenID)
+	if !ok {
+		return p1fws.Delivery{}, nil
+	}
+	if message.messageID == "" {
+		return p1fws.Delivery{}, errors.New("feishu text event is missing message_id")
+	}
+	if s.outbox == nil {
+		return p1fws.Delivery{}, errors.New("P1F outbox is not initialized")
+	}
+	binding := deliveryBinding(message.messageID)
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	s.deliveryMu.Lock()
+	tombstone, delivered, err := s.outbox.delivered(message.messageID)
+	if err != nil {
+		s.deliveryMu.Unlock()
+		return p1fws.Delivery{}, fmt.Errorf("load delivered tombstone: %w", err)
+	}
+	if delivered {
+		s.deliveryMu.Unlock()
+		if tombstone.ReplyUUID != binding.ReplyUUID {
+			return p1fws.Delivery{}, errors.New("delivered tombstone reply UUID mismatch")
+		}
+		return binding, nil
+	}
+	if !s.outbox.contains(message.messageID) {
+		if err := s.outbox.reserveDeliveredCapacity(); err != nil {
+			s.deliveryMu.Unlock()
+			return p1fws.Delivery{}, err
+		}
+	}
+	entry, alreadyPersisted, err := s.outbox.persistReceived(message)
+	s.deliveryMu.Unlock()
+	if err != nil {
+		return p1fws.Delivery{}, fmt.Errorf("persist received message: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return p1fws.Delivery{}, err
+	}
+	switch s.deduper.begin(message.messageID) {
+	case dedupeDuplicate:
+		if !alreadyPersisted {
+			if err := s.outbox.removeState(message.messageID, outboxReceived); err != nil {
+				return p1fws.Delivery{}, fmt.Errorf("remove newly persisted duplicate: %w", err)
+			}
+		}
+		return binding, nil
+	case dedupeFull:
+		return p1fws.Delivery{}, errors.New("message dedupe capacity reached")
+	}
+	if err := ctx.Err(); err != nil {
+		s.deduper.abort(message.messageID)
+		return p1fws.Delivery{}, err
+	}
+	if !s.queueOutboxEntry(entry) {
+		s.deduper.abort(message.messageID)
+		if err := ctx.Err(); err != nil {
+			return p1fws.Delivery{}, err
+		}
+		return p1fws.Delivery{}, fmt.Errorf("session %q queue or text budget is full", message.sessionKey)
+	}
+	return binding, nil
+}
+
+func (s *service) observeACK(delivery p1fws.Delivery, status p1fws.ACKStatus) error {
+	if delivery.MessageID == "" || delivery.ReplyUUID != messageUUID(delivery.MessageID) ||
+		!validACKStatus(status) {
+		return errors.New("invalid ACK delivery binding")
+	}
+	if s.outbox == nil {
+		return errors.New("P1F outbox is not initialized")
+	}
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	found, err := s.outbox.markACK(delivery.MessageID, delivery.ReplyUUID, status)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("ACK binding %q has no durable state", delivery.MessageID)
+	}
+	return nil
+}
+
+func (s *service) queueOutboxEntry(entry outboxEntry) bool {
+	messageID := entry.MessageID
+	chatID := entry.ChatID
+	sessionKey := entry.SessionKey
+	var messages []chatMessage
+	var sessionReady bool
+	return s.executor.submitPreparedText(sessionKey, string(entry.Text), func(userText string) {
+		messages, sessionReady = s.sessions.begin(sessionKey, s.model.systemPrompt, userText)
+	}, func(userText string) {
+		delivered := false
+		defer func() {
+			if delivered {
+				s.deduper.complete(messageID)
+			} else {
+				s.deduper.abort(messageID)
+			}
+		}()
+		delivered = s.processOutboxEntry(chatID, sessionKey, userText, messageID, messages, sessionReady)
+	})
+}
+
+func (s *service) processOutboxEntry(
+	chatID, sessionKey, userText, messageID string,
+	messages []chatMessage,
+	sessionReady bool,
+) bool {
+	root := s.ctx
+	if root == nil {
+		root = context.Background()
+	}
+	entry, err := s.outbox.load(messageID)
+	if err != nil {
+		log.Printf("load outbox message failed: %v", err)
+		return false
+	}
+	if entry.ChatID != chatID || entry.SessionKey != sessionKey || !bytes.Equal(entry.Text, []byte(userText)) {
+		log.Printf("outbox message %q changed before processing", messageID)
+		return false
+	}
+	historyReply := ""
+	persistHistory := false
+	if sessionReady {
+		defer func() { s.sessions.finish(sessionKey, userText, historyReply, persistHistory) }()
+	}
+
+	if entry.State == outboxReceived {
+		reply := "当前会话较多，请稍后再试。"
+		modelSucceeded := false
+		if sessionReady {
+			modelCtx, modelCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+			reply, err = s.model.complete(modelCtx, messages)
+			modelCancel()
+			if err != nil {
+				if root.Err() != nil {
+					log.Printf("model request canceled before outbox answer: %v", err)
+					return false
+				}
+				log.Printf("model request failed: %v", err)
+				reply = "模型暂时不可用，请稍后再试。"
+			} else {
+				modelSucceeded = true
+			}
+		}
+		entry, err = s.outbox.markAnswered(messageID, reply, modelSucceeded)
+		if err != nil {
+			log.Printf("persist outbox answer failed: %v", err)
+			return false
+		}
+	}
+
+	reply := string(entry.Answer)
+	sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+	sendErr := s.sendText(sendCtx, chatID, reply, messageID)
+	sendCancel()
+	if sendErr != nil {
+		log.Printf("feishu send failed: %v", sendErr)
+		return false
+	}
+	s.deliveryMu.Lock()
+	created, deliveredErr := s.outbox.markDelivered(messageID, entry.ReplyUUID)
+	s.deliveryMu.Unlock()
+	if deliveredErr != nil {
+		log.Printf("persist delivered tombstone failed: %v", deliveredErr)
+		return false
+	}
+	if created && sessionReady && entry.PersistHistory {
+		historyReply = reply
+		persistHistory = true
+	}
+	return true
+}
+
+func (s *service) recoverOutbox(ctx context.Context) error {
+	if s.outbox == nil {
+		return nil
+	}
+	for _, messageID := range s.outbox.pendingMessageIDs() {
+		entry, err := s.outbox.load(messageID)
+		if err != nil {
+			return fmt.Errorf("load pending outbox message %q: %w", messageID, err)
+		}
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			switch s.deduper.begin(messageID) {
+			case dedupeDuplicate:
+				break
+			case dedupeFull:
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+				continue
+			case dedupeAccepted:
+				if s.queueOutboxEntry(entry) {
+					break
+				}
+				s.deduper.abort(messageID)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+				continue
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func (s *service) answer(chatID, sessionKey, userText, messageID string) {
+	messages, sessionReady := s.sessions.begin(sessionKey, s.model.systemPrompt, userText)
+	s.answerPrepared(chatID, sessionKey, userText, messageID, messages, sessionReady)
+}
+
+func (s *service) answerPrepared(
+	chatID, sessionKey, userText, messageID string,
+	messages []chatMessage,
+	sessionReady bool,
+) {
+	root := s.ctx
+	if root == nil {
+		root = context.Background()
+	}
+	if !sessionReady {
+		reply := "当前会话较多，请稍后再试。"
+		sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+		defer sendCancel()
+		if err := s.sendText(sendCtx, chatID, reply, messageID); err != nil {
+			log.Printf("feishu send failed: %v", err)
+		}
+		return
+	}
+	persist := false
+	var reply string
+	defer func() { s.sessions.finish(sessionKey, userText, reply, persist) }()
+	modelCtx, modelCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+	reply, modelErr := s.model.complete(modelCtx, messages)
+	modelCancel()
+	if modelErr != nil {
+		log.Printf("model request failed: %v", modelErr)
+		reply = "模型暂时不可用，请稍后再试。"
+	}
+	sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+	defer sendCancel()
+	sendErr := s.sendText(sendCtx, chatID, reply, messageID)
+	if sendErr != nil {
+		log.Printf("feishu send failed: %v", sendErr)
+		return
+	}
+	persist = modelErr == nil
 }
 
 func newService(cfg *config) (*service, error) {
@@ -534,9 +2567,34 @@ func newService(cfg *config) (*service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load feishu app secret: %w", err)
 	}
+	if appSecret == "" {
+		return nil, errors.New("feishu app secret resolved to an empty value")
+	}
 	apiKey, err := cfg.Model.APIKey.load()
 	if err != nil {
 		return nil, fmt.Errorf("load model api key: %w", err)
+	}
+	if apiKey == "" {
+		return nil, errors.New("model api key resolved to an empty value")
+	}
+	customHeaders := make(map[string]string, len(cfg.Model.CustomHeaders))
+	customHeaderBytes := 0
+	for key, reference := range cfg.Model.CustomHeaders {
+		value, err := reference.load()
+		if err != nil {
+			return nil, fmt.Errorf("load model custom header %q: %w", key, err)
+		}
+		if value == "" {
+			return nil, fmt.Errorf("model custom header %q resolved to an empty value", key)
+		}
+		customHeaderBytes += len(key) + len(value)
+		if customHeaderBytes > maxCustomHeaderValueBytes {
+			return nil, fmt.Errorf("model custom headers exceed %d resolved bytes", maxCustomHeaderValueBytes)
+		}
+		customHeaders[key] = value
+	}
+	if len(customHeaders) == 0 {
+		customHeaders = nil
 	}
 	verify, err := cfg.Feishu.VerificationToken.load()
 	if err != nil {
@@ -550,16 +2608,26 @@ func newService(cfg *config) (*service, error) {
 	if err != nil {
 		return nil, err
 	}
+	outbox, err := newDiskOutbox(cfg.Runtime.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize P1F outbox: %w", err)
+	}
+	if err := outbox.validateDeliveredReservations(); err != nil {
+		return nil, fmt.Errorf("reserve delivered tombstones: %w", err)
+	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig.Clone()}
 	return &service{
 		cfg: cfg, appSecret: appSecret, verify: verify, encrypt: encrypt,
 		model: &openAIClient{
 			endpoint: completionEndpoint(cfg.Model.APIBase), apiKey: apiKey, model: cfg.Model.Name,
 			systemPrompt: cfg.Model.SystemPrompt, maxTokens: cfg.Model.MaxTokens,
-			temperature: cfg.Model.Temperature, customHeaders: cfg.Model.CustomHeaders,
+			temperature: cfg.Model.Temperature, customHeaders: customHeaders,
 			httpClient: &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport.Clone()},
 		},
 		sessions:  newSessionStore(cfg.Runtime.MaxContextRounds),
+		executor:  newSessionExecutor(),
+		deduper:   newMessageDeduper(),
+		outbox:    outbox,
 		http:      &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport},
 		tlsConfig: tlsConfig,
 	}, nil
@@ -595,6 +2663,113 @@ func setupLogging(stateDir string) (func(), error) {
 	return func() { file.Close() }, nil
 }
 
+func runService(
+	parent context.Context,
+	svc *service,
+	fetchBot func(context.Context) error,
+	receive func(context.Context) error,
+	shutdownTimeout time.Duration,
+) error {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	svc.ctx = ctx
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	monitorStop := make(chan struct{})
+	monitorDone := make(chan struct{})
+	externalStop := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		select {
+		case <-parent.Done():
+		case <-signals:
+		case <-monitorStop:
+			return
+		}
+		svc.executor.stopAccepting()
+		close(externalStop)
+		cancel()
+	}()
+	defer func() {
+		signal.Stop(signals)
+		close(monitorStop)
+		cancel()
+		<-monitorDone
+	}()
+
+	botInfoCtx, botInfoCancel := context.WithTimeout(ctx, 30*time.Second)
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		err = fetchBot(botInfoCtx)
+		if err == nil || botInfoCtx.Err() != nil {
+			break
+		}
+		if attempt < 2 {
+			timer := time.NewTimer(time.Duration(1<<attempt) * time.Second)
+			select {
+			case <-botInfoCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+	}
+	botInfoCancel()
+	if err != nil {
+		select {
+		case <-externalStop:
+			return nil
+		default:
+		}
+		return fmt.Errorf("fetch Feishu bot open_id: %w", err)
+	}
+	if err := svc.recoverOutbox(ctx); err != nil {
+		svc.executor.stopAccepting()
+		cancel()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutdownErr := svc.executor.shutdown(shutdownCtx)
+		shutdownCancel()
+		select {
+		case <-externalStop:
+			if errors.Is(err, context.Canceled) && shutdownErr == nil {
+				return nil
+			}
+		default:
+		}
+		resultErr := fmt.Errorf("recover P1F outbox: %w", err)
+		if shutdownErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("session executor shutdown: %w", shutdownErr))
+		}
+		return resultErr
+	}
+
+	runErr := receive(ctx)
+	externallyStopped := false
+	select {
+	case <-externalStop:
+		externallyStopped = true
+	default:
+		svc.executor.stopAccepting()
+		cancel()
+	}
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	shutdownErr := svc.executor.shutdown(shutdownCtx)
+	shutdownCancel()
+	var resultErr error
+	if externallyStopped {
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			resultErr = fmt.Errorf("feishu websocket stopped during shutdown: %w", runErr)
+		}
+	} else if runErr == nil {
+		resultErr = errors.New("feishu websocket stopped unexpectedly without an error")
+	} else {
+		resultErr = fmt.Errorf("feishu websocket stopped unexpectedly: %w", runErr)
+	}
+	if shutdownErr != nil {
+		resultErr = errors.Join(resultErr, fmt.Errorf("session executor shutdown: %w", shutdownErr))
+	}
+	return resultErr
+}
+
 func main() {
 	configPath := flag.String("config", "/run/robot/state/config.json", "configuration file")
 	showVersion := flag.Bool("version", false, "print version")
@@ -623,11 +2798,15 @@ func main() {
 	if cfg.Feishu.IsLark {
 		domain = "https://open.larksuite.com"
 	}
-	client := p1fws.New(cfg.Feishu.AppID, svc.appSecret, domain, svc.tlsConfig, svc.handlePayload)
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	log.Printf("picoclaw-p1f %s starting", version)
-	if err := client.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("feishu websocket stopped: %v", err)
+	client := p1fws.NewWithDelivery(
+		cfg.Feishu.AppID, svc.appSecret, domain, svc.tlsConfig,
+		svc.handlePayloadDelivery, svc.observeACK,
+	)
+	err = runService(context.Background(), svc, svc.fetchBotOpenID, func(ctx context.Context) error {
+		log.Printf("picoclaw-p1f %s starting", version)
+		return client.Start(ctx)
+	}, 5*time.Second)
+	if err != nil {
+		log.Fatal(err)
 	}
 }

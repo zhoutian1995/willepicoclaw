@@ -1,14 +1,14 @@
 {
   "feishu": {
     "app_id": "",
-    "app_secret": "file:///run/robot/state/secrets/feishu_app_secret",
+    "app_secret": "file-env://P1F_DEVICE_STATE_DIR/secrets/feishu_app_secret",
     "verification_token": "",
     "encrypt_key": "",
     "is_lark": false
   },
   "model": {
     "api_base": "https://replace-with-provider.example/v1",
-    "api_key": "file:///run/robot/state/secrets/model_api_key",
+    "api_key": "file-env://P1F_DEVICE_STATE_DIR/secrets/model_api_key",
     "name": "replace-with-model",
     "system_prompt": "你是P1F桌面机器人的中文助手。回答简洁、准确。",
     "timeout_secs": 60,
@@ -18,8 +18,8 @@
   },
   "runtime": {
     "max_context_rounds": 8,
-    "state_dir": "/run/robot/state",
-    "ca_bundle": "/run/robot/release/config/ca-certificates.crt",
+    "state_dir": "env://P1F_RUNTIME_DIR",
+    "ca_bundle": "env://P1F_CA_BUNDLE",
     "ntp_servers": ["ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"]
   }
 }
