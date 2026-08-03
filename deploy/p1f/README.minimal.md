@@ -1,8 +1,9 @@
 # P1F minimal Feishu runtime
 
-This target supports text-only Feishu direct messages, group mentions, an
-optional OpenAI-compatible chat-completions endpoint, and eight in-memory
-context rounds.
+This target supports one text-only Feishu command path, an optional
+OpenAI-compatible chat-completions endpoint, and eight in-memory context
+rounds. It can request only versioned allowlisted semantic actions from the
+local `p1f-hwsvc` Unix socket.
 
 Set `model.mode` to `disabled` to validate Feishu without model credentials.
 `/ping` replies with `P1F online`; every other accepted text message replies
@@ -20,6 +21,25 @@ accumulated answer. Card updates are rate-limited by
 `model.stream_update_millis` (clamped to 500–5000 ms). If reaction permission,
 card creation, SSE, or card patching is unavailable, the durable outbox keeps
 the answer and falls back to a single ordinary text message.
+
+When the model selects hardware behavior it must return exactly
+`P1F_ACTION:<action>`. Candidate directive bytes are not streamed to Feishu.
+PicoClaw validates the fixed allowlist, binds a deterministic request ID to the
+durable Feishu message ID, supplies a short deadline and the last observed
+hwsvc generation, and displays only the bound hwsvc result. Normal text answers
+retain the existing SSE streaming behavior. The model cannot provide MI, I2C,
+GPIO, motor, audio or file-system parameters.
+
+Hardware client fields are optional and default to:
+
+```json
+{
+  "hardware": {
+    "socket_path": "/var/run/p1f-hwsvc.sock",
+    "action_timeout_millis": 15000
+  }
+}
+```
 
 Example model fields:
 

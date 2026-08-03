@@ -29,4 +29,7 @@ The build requires Go 1.25.12 and the `goolm` tag. Without `goolm`, the Matrix d
 
 `config.p1f.example.json` contains no usable credentials. Create the real configuration on the board or in a private deployment overlay. Never commit Feishu credentials or model API keys.
 
-The initial profile disables shell execution, MCP, cron, and web search. Hardware control is enabled later through an allowlisted `p1fctl` integration after `p1f-hwsvc` exists.
+The profile disables shell execution, MCP, cron, and web search. Hardware
+requests use the versioned allowlisted semantic protocol on
+`/var/run/p1f-hwsvc.sock`; PicoClaw never receives a general `p1fctl`, shell,
+MI, I2C, GPIO, motor-register, audio-device or file-path surface.

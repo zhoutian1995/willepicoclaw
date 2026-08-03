@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,7 +75,7 @@ func TestRenderRuntimeEnvironment(t *testing.T) {
 	for _, expected := range []string{
 		"P1F", "f41c26ea332b", "linux/armv7", "nfs-state-volatile", "test-release",
 		"wlan0=up", "192.168.110.43", "test-model", "模型不在板端本地运行",
-		"当前未向模型开放", "不是外部知识库内容",
+		"只能选择固定语义动作", "不是外部知识库内容",
 	} {
 		if !strings.Contains(value, expected) {
 			t.Fatalf("runtime environment omitted %q: %s", expected, value)
@@ -94,13 +95,223 @@ func TestModelSystemPromptIncludesRuntimeEnvironmentWithoutSecrets(t *testing.T)
 	cfg.Model.APIKey = secret("file-env://P1F_DEVICE_STATE_DIR/secrets/model_api_key")
 	service := &service{cfg: cfg, model: &openAIClient{systemPrompt: "base prompt"}}
 	value := service.modelSystemPrompt()
-	for _, expected := range []string{"base prompt", "板端实时运行环境", "f41c26ea332b", "test-model"} {
+	for _, expected := range []string{
+		"base prompt", "板端实时运行环境", "f41c26ea332b", "test-model",
+		"P1F_ACTION:<action>", "camera-inspect-bounded", "不能生成或猜测 MI 参数",
+	} {
 		if !strings.Contains(value, expected) {
 			t.Fatalf("system prompt omitted %q", expected)
 		}
 	}
 	if strings.Contains(value, "model_api_key") || strings.Contains(value, "file-env://") {
 		t.Fatalf("system prompt exposed a secret reference: %s", value)
+	}
+}
+
+func TestSemanticActionDirectiveIsStrictAndAllowlisted(t *testing.T) {
+	action, directive, err := parseActionDirective("  P1F_ACTION:camera-status\n")
+	if err != nil || !directive || action != "camera-status" {
+		t.Fatalf("action=%q directive=%v err=%v", action, directive, err)
+	}
+	if action, directive, err = parseActionDirective("普通回答"); err != nil || directive || action != "" {
+		t.Fatalf("normal reply action=%q directive=%v err=%v", action, directive, err)
+	}
+	for _, value := range []string{
+		"P1F_ACTION:",
+		"P1F_ACTION:camera-status extra",
+		"P1F_ACTION:camera_status",
+		"P1F_ACTION:dance",
+		"P1F_ACTION:camera-status\nextra",
+	} {
+		if _, directive, err := parseActionDirective(value); !directive || err == nil {
+			t.Fatalf("invalid directive %q was accepted: directive=%v err=%v",
+				value, directive, err)
+		}
+	}
+}
+
+func TestSemanticActionProgressHidesOnlyDirectiveCandidates(t *testing.T) {
+	for _, value := range []string{"", "P", "P1F_ACTION:", "  P1F_ACTION:camera-status"} {
+		if !suppressActionDirectiveProgress(value) {
+			t.Fatalf("directive progress %q was exposed", value)
+		}
+	}
+	for _, value := range []string{"你好", "P1F 设备在线", "P1F_ACTION is not a directive"} {
+		if suppressActionDirectiveProgress(value) {
+			t.Fatalf("normal progress %q was suppressed", value)
+		}
+	}
+}
+
+func TestHardwareActionRequestIDIsDeterministicAndMessageBound(t *testing.T) {
+	first := hardwareActionRequestID("message-1")
+	if first != hardwareActionRequestID("message-1") || first == hardwareActionRequestID("message-2") {
+		t.Fatalf("unexpected request IDs: %q", first)
+	}
+	if len(first) > 64 || !strings.HasPrefix(first, "p1f-action-") {
+		t.Fatalf("invalid request ID %q", first)
+	}
+}
+
+type fakeHardwareActionClient struct {
+	messageID string
+	action    string
+	result    hardwareActionResult
+	err       error
+	calls     int
+}
+
+func (f *fakeHardwareActionClient) DoAction(
+	_ context.Context, messageID, action string,
+) (hardwareActionResult, error) {
+	f.calls++
+	f.messageID = messageID
+	f.action = action
+	return f.result, f.err
+}
+
+func TestResolveModelReplyExecutesOnlyBoundSemanticAction(t *testing.T) {
+	fake := &fakeHardwareActionClient{result: hardwareActionResult{
+		OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: 1,
+		RequestID: "ignored-by-fake", Action: "camera-inspect-bounded",
+		Status: "completed", Reason: "ok", Generation: 3,
+		CameraState: "cold", CameraConfigured: true,
+		Frames: 16, Width: 640, Height: 352,
+	}}
+	svc := &service{hwsvc: fake}
+	if got := svc.resolveModelReply(context.Background(), "message-1", "普通回答"); got != "普通回答" {
+		t.Fatalf("normal reply changed: %q", got)
+	}
+	if fake.calls != 0 {
+		t.Fatal("normal reply touched hardware")
+	}
+	got := svc.resolveModelReply(
+		context.Background(), "message-1", "P1F_ACTION:camera-inspect-bounded")
+	if !strings.Contains(got, "640×352") || !strings.Contains(got, "16 帧") {
+		t.Fatalf("unexpected action result text: %q", got)
+	}
+	if fake.calls != 1 || fake.messageID != "message-1" || fake.action != "camera-inspect-bounded" {
+		t.Fatalf("fake call=%d message=%q action=%q", fake.calls, fake.messageID, fake.action)
+	}
+	got = svc.resolveModelReply(context.Background(), "message-2", "P1F_ACTION:dance")
+	if !strings.Contains(got, "无效") || fake.calls != 1 {
+		t.Fatalf("invalid directive result=%q calls=%d", got, fake.calls)
+	}
+}
+
+func TestUnixHardwareActionClientRetriesOneStaleGeneration(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "hwsvc.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	requestID := hardwareActionRequestID("message-1")
+	serverErr := make(chan error, 1)
+	go func() {
+		defer close(serverErr)
+		for attempt := 0; attempt < 2; attempt++ {
+			connection, err := listener.Accept()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			line, err := bufio.NewReader(connection).ReadString('\n')
+			if err != nil {
+				connection.Close()
+				serverErr <- err
+				return
+			}
+			expectedGeneration := attempt * 7
+			expected := fmt.Sprintf("action.v1|%s|", requestID)
+			if !strings.HasPrefix(line, expected) ||
+				!strings.Contains(line, fmt.Sprintf("|%d|camera-status\n", expectedGeneration)) {
+				connection.Close()
+				serverErr <- fmt.Errorf("unexpected request %q", line)
+				return
+			}
+			status, reason, ok := "rejected", "stale-generation", false
+			if attempt == 1 {
+				status, reason, ok = "completed", "ok", true
+			}
+			_, err = fmt.Fprintf(connection,
+				`{"ok":%t,"service":"p1f-hwsvc","action_protocol_version":1,`+
+					`"request_id":"%s","action":"camera-status","status":"%s",`+
+					`"reason":"%s","generation":7,"camera_state":"cold",`+
+					`"camera_ready":false,"camera_configured":true}`+"\n",
+				ok, requestID, status, reason)
+			connection.Close()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+		}
+	}()
+	client := newUnixHardwareActionClient(socketPath, 2*time.Second)
+	result, err := client.DoAction(context.Background(), "message-1", "camera-status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.Status != "completed" || result.Generation != 7 || client.generation != 7 {
+		t.Fatalf("result=%+v generation=%d", result, client.generation)
+	}
+	for err := range serverErr {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHardwareActionResultBindingIsFailClosed(t *testing.T) {
+	valid := hardwareActionResult{
+		OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: 1,
+		RequestID: "request", Action: "camera-status", Status: "completed", Reason: "ok",
+	}
+	if err := validHardwareActionResult(valid, "request", "camera-status"); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*hardwareActionResult){
+		"service": func(value *hardwareActionResult) { value.Service = "other" },
+		"version": func(value *hardwareActionResult) { value.ActionProtocolVersion = 2 },
+		"request": func(value *hardwareActionResult) { value.RequestID = "other" },
+		"action":  func(value *hardwareActionResult) { value.Action = "stop-all" },
+		"status":  func(value *hardwareActionResult) { value.Status = "unknown" },
+		"ok":      func(value *hardwareActionResult) { value.OK = false },
+		"reason":  func(value *hardwareActionResult) { value.Reason = "failed" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := valid
+			mutate(&candidate)
+			if err := validHardwareActionResult(candidate, "request", "camera-status"); err == nil {
+				t.Fatalf("mutation %s was accepted: %+v", name, candidate)
+			}
+		})
+	}
+}
+
+func TestNormalizeHardwareConfigDefaultsAndRejectsUnsafeValues(t *testing.T) {
+	cfg := &config{}
+	if err := normalizeHardwareConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hardware.SocketPath != defaultHWServiceSocket ||
+		cfg.Hardware.ActionTimeoutMillis != defaultActionTimeoutMS {
+		t.Fatalf("hardware defaults=%+v", cfg.Hardware)
+	}
+	for _, candidate := range []config{
+		{Hardware: struct {
+			SocketPath          string `json:"socket_path"`
+			ActionTimeoutMillis int    `json:"action_timeout_millis"`
+		}{SocketPath: "relative.sock", ActionTimeoutMillis: 1000}},
+		{Hardware: struct {
+			SocketPath          string `json:"socket_path"`
+			ActionTimeoutMillis int    `json:"action_timeout_millis"`
+		}{SocketPath: defaultHWServiceSocket, ActionTimeoutMillis: 999}},
+	} {
+		value := candidate
+		if err := normalizeHardwareConfig(&value); err == nil {
+			t.Fatalf("unsafe hardware config was accepted: %+v", value.Hardware)
+		}
 	}
 }
 
@@ -1977,6 +2188,63 @@ func TestHandlePayloadConcurrentDuplicateIsIdempotent(t *testing.T) {
 	}
 	if count, size := outbox.stats(); count != 0 || size != 0 {
 		t.Fatalf("delivered duplicate left outbox count=%d bytes=%d", count, size)
+	}
+}
+
+func TestOutboxModelActionUsesHWServiceAndPersistsOnlyBoundResult(t *testing.T) {
+	modelTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
+			Body: io.NopCloser(strings.NewReader(
+				`{"choices":[{"message":{"role":"assistant","content":"P1F_ACTION:camera-inspect-bounded"}}]}`)),
+		}, nil
+	})
+	var sentText string
+	feishuTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body map[string]string
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		var content map[string]string
+		if err := json.Unmarshal([]byte(body["content"]), &content); err != nil {
+			return nil, err
+		}
+		sentText = content["text"]
+		return &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
+			Body: io.NopCloser(strings.NewReader(`{"code":0}`)),
+		}, nil
+	})
+	outbox := newTestOutbox(t)
+	svc := newOutboxTestService(t, outbox, modelTransport, feishuTransport)
+	svc.cfg.Hardware.ActionTimeoutMillis = 1000
+	fake := &fakeHardwareActionClient{result: hardwareActionResult{
+		OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: 1,
+		Action: "camera-inspect-bounded", Status: "completed", Reason: "ok",
+		Generation: 1, CameraState: "cold", CameraConfigured: true,
+		Frames: 16, Width: 640, Height: 352,
+	}}
+	svc.hwsvc = fake
+	if err := svc.handlePayload(context.Background(), privateTextPayload("semantic-action")); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, svc)
+	if fake.calls != 1 || fake.messageID != "semantic-action" ||
+		fake.action != "camera-inspect-bounded" {
+		t.Fatalf("hardware calls=%d message=%q action=%q",
+			fake.calls, fake.messageID, fake.action)
+	}
+	if !strings.Contains(sentText, "640×352") || strings.Contains(sentText, actionDirectivePrefix) {
+		t.Fatalf("sent text=%q", sentText)
+	}
+	if count, size := outbox.stats(); count != 0 || size != 0 {
+		t.Fatalf("delivered action left outbox count=%d bytes=%d", count, size)
+	}
+	history := svc.sessions.sessions["p2p:sender"]
+	if history == nil || len(history.messages) != 2 ||
+		strings.Contains(history.messages[1].Content, actionDirectivePrefix) ||
+		history.messages[1].Content != sentText {
+		t.Fatalf("action history=%#v sent=%q", history, sentText)
 	}
 }
 

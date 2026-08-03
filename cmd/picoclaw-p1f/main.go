@@ -36,13 +36,20 @@ import (
 	"github.com/sipeed/picoclaw/internal/p1fws"
 )
 
-const version = "p1f-minimal-3"
+const version = "p1f-minimal-4"
 
 const (
 	modelModeOpenAICompatible = "openai_compatible"
 	modelModeDisabled         = "disabled"
 	disabledPingReply         = "P1F online"
 	disabledModelReply        = "飞书连接正常；模型尚未配置。"
+	actionDirectivePrefix     = "P1F_ACTION:"
+	actionProtocolVersion     = 1
+	defaultHWServiceSocket    = "/var/run/p1f-hwsvc.sock"
+	defaultActionTimeoutMS    = 15000
+	minActionTimeoutMS        = 1000
+	maxActionTimeoutMS        = 30000
+	maxHWServiceResponseBytes = 16 * 1024
 )
 
 type secret string
@@ -461,6 +468,31 @@ type config struct {
 		NTPServers       []string `json:"ntp_servers"`
 		CABundle         string   `json:"ca_bundle"`
 	} `json:"runtime"`
+	Hardware struct {
+		SocketPath          string `json:"socket_path"`
+		ActionTimeoutMillis int    `json:"action_timeout_millis"`
+	} `json:"hardware"`
+}
+
+func normalizeHardwareConfig(cfg *config) error {
+	if cfg.Hardware.SocketPath == "" {
+		cfg.Hardware.SocketPath = defaultHWServiceSocket
+	}
+	if err := validateCanonicalAbsolutePath(cfg.Hardware.SocketPath); err != nil {
+		return fmt.Errorf("invalid hardware socket_path: %w", err)
+	}
+	if len(cfg.Hardware.SocketPath) >= 104 {
+		return errors.New("hardware socket_path is too long")
+	}
+	if cfg.Hardware.ActionTimeoutMillis <= 0 {
+		cfg.Hardware.ActionTimeoutMillis = defaultActionTimeoutMS
+	}
+	if cfg.Hardware.ActionTimeoutMillis < minActionTimeoutMS ||
+		cfg.Hardware.ActionTimeoutMillis > maxActionTimeoutMS {
+		return fmt.Errorf("hardware action_timeout_millis must be between %d and %d",
+			minActionTimeoutMS, maxActionTimeoutMS)
+	}
+	return nil
 }
 
 func normalizeModelMode(value string) (string, error) {
@@ -577,6 +609,9 @@ func loadConfig(path string) (*config, error) {
 	}
 	if len(cfg.Runtime.NTPServers) == 0 {
 		cfg.Runtime.NTPServers = []string{"ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"}
+	}
+	if err := normalizeHardwareConfig(&cfg); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }
@@ -1294,6 +1329,186 @@ func (c *openAIClient) completeWithProgress(
 	return "", lastErr
 }
 
+func allowedSemanticAction(action string) bool {
+	switch action {
+	case "camera-status", "camera-inspect-bounded",
+		"look-left-small", "look-right-small", "look-up-small", "look-down-small",
+		"center", "nod", "shake-head", "play-cue", "stop-all":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseActionDirective(value string) (string, bool, error) {
+	trimmed := strings.TrimSpace(value)
+	if !strings.HasPrefix(trimmed, actionDirectivePrefix) {
+		return "", false, nil
+	}
+	action := strings.TrimPrefix(trimmed, actionDirectivePrefix)
+	if action == "" || strings.TrimSpace(action) != action ||
+		strings.ContainsAny(action, "\r\n\t ") {
+		return "", true, errors.New("model action directive is not canonical")
+	}
+	if !allowedSemanticAction(action) {
+		return "", true, fmt.Errorf("model selected unsupported action %q", action)
+	}
+	return action, true, nil
+}
+
+func suppressActionDirectiveProgress(value string) bool {
+	trimmed := strings.TrimLeftFunc(value, unicode.IsSpace)
+	return strings.HasPrefix(actionDirectivePrefix, trimmed) ||
+		strings.HasPrefix(trimmed, actionDirectivePrefix)
+}
+
+type hardwareActionResult struct {
+	OK                    bool   `json:"ok"`
+	Service               string `json:"service"`
+	ActionProtocolVersion int    `json:"action_protocol_version"`
+	RequestID             string `json:"request_id"`
+	Action                string `json:"action"`
+	Status                string `json:"status"`
+	Reason                string `json:"reason"`
+	Generation            uint   `json:"generation"`
+	CameraState           string `json:"camera_state"`
+	CameraReady           bool   `json:"camera_ready"`
+	CameraConfigured      bool   `json:"camera_configured"`
+	Frames                uint   `json:"frames"`
+	Width                 uint   `json:"width"`
+	Height                uint   `json:"height"`
+	AverageIntervalUS     uint64 `json:"average_interval_us"`
+	LumaMean              uint64 `json:"luma_mean"`
+	LumaDeltaMeanX1000    uint64 `json:"luma_delta_mean_x1000"`
+}
+
+type hardwareActionClient interface {
+	DoAction(context.Context, string, string) (hardwareActionResult, error)
+}
+
+type unixHardwareActionClient struct {
+	path       string
+	timeout    time.Duration
+	mu         sync.Mutex
+	generation uint
+	now        func() time.Time
+}
+
+func newUnixHardwareActionClient(path string, timeout time.Duration) *unixHardwareActionClient {
+	return &unixHardwareActionClient{path: path, timeout: timeout, now: time.Now}
+}
+
+func hardwareActionRequestID(messageID string) string {
+	digest := sha256.Sum256([]byte("P1F_ACTION_V1\x00" + messageID))
+	return fmt.Sprintf("p1f-action-%x", digest[:16])
+}
+
+func validHardwareActionResult(result hardwareActionResult, requestID, action string) error {
+	if result.Service != "p1f-hwsvc" || result.ActionProtocolVersion != actionProtocolVersion {
+		return errors.New("hardware service response identity mismatch")
+	}
+	if result.RequestID != requestID || result.Action != action {
+		return errors.New("hardware service response binding mismatch")
+	}
+	if result.Reason == "" || len(result.Reason) > 64 {
+		return errors.New("hardware service response reason is invalid")
+	}
+	switch result.Status {
+	case "completed":
+		if !result.OK || result.Reason != "ok" {
+			return errors.New("hardware service completed result is inconsistent")
+		}
+	case "rejected", "failed":
+		if result.OK {
+			return errors.New("hardware service failure result is inconsistent")
+		}
+	default:
+		return errors.New("hardware service response status is invalid")
+	}
+	return nil
+}
+
+func (c *unixHardwareActionClient) exchange(
+	ctx context.Context, requestID, action string, generation uint,
+) (hardwareActionResult, error) {
+	now := c.now()
+	deadline := now.Add(c.timeout)
+	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+		deadline = contextDeadline
+	}
+	if !deadline.After(now) {
+		return hardwareActionResult{}, context.DeadlineExceeded
+	}
+	wire := fmt.Sprintf("action.v1|%s|%d|%d|%s\n",
+		requestID, deadline.UnixMilli(), generation, action)
+	if len(wire) >= 256 {
+		return hardwareActionResult{}, errors.New("hardware action request exceeds protocol limit")
+	}
+	dialer := net.Dialer{Timeout: c.timeout}
+	connection, err := dialer.DialContext(ctx, "unix", c.path)
+	if err != nil {
+		return hardwareActionResult{}, fmt.Errorf("connect hardware service: %w", err)
+	}
+	defer connection.Close()
+	if err := connection.SetDeadline(deadline); err != nil {
+		return hardwareActionResult{}, fmt.Errorf("set hardware service deadline: %w", err)
+	}
+	if _, err := io.WriteString(connection, wire); err != nil {
+		return hardwareActionResult{}, fmt.Errorf("write hardware action: %w", err)
+	}
+	closeWriter, ok := connection.(interface{ CloseWrite() error })
+	if !ok {
+		return hardwareActionResult{}, errors.New("hardware service connection cannot half-close")
+	}
+	if err := closeWriter.CloseWrite(); err != nil {
+		return hardwareActionResult{}, fmt.Errorf("finish hardware action request: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(connection, maxHWServiceResponseBytes+1))
+	if err != nil {
+		return hardwareActionResult{}, fmt.Errorf("read hardware action result: %w", err)
+	}
+	if len(data) == 0 || len(data) > maxHWServiceResponseBytes {
+		return hardwareActionResult{}, errors.New("hardware service response size is invalid")
+	}
+	var result hardwareActionResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return hardwareActionResult{}, fmt.Errorf("decode hardware action result: %w", err)
+	}
+	if err := validHardwareActionResult(result, requestID, action); err != nil {
+		return hardwareActionResult{}, err
+	}
+	return result, nil
+}
+
+func (c *unixHardwareActionClient) DoAction(
+	ctx context.Context, messageID, action string,
+) (hardwareActionResult, error) {
+	if messageID == "" {
+		return hardwareActionResult{}, errors.New("hardware action requires a message ID")
+	}
+	if !allowedSemanticAction(action) {
+		return hardwareActionResult{}, errors.New("hardware action is not allowlisted")
+	}
+	requestID := hardwareActionRequestID(messageID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		result, err := c.exchange(ctx, requestID, action, c.generation)
+		if err != nil {
+			return hardwareActionResult{}, err
+		}
+		c.generation = result.Generation
+		if result.Status == "rejected" && result.Reason == "stale-generation" {
+			if attempt == 0 {
+				continue
+			}
+			return hardwareActionResult{}, errors.New("hardware generation did not converge")
+		}
+		return result, nil
+	}
+	return hardwareActionResult{}, errors.New("hardware generation did not converge")
+}
+
 type service struct {
 	cfg         *config
 	ctx         context.Context
@@ -1303,6 +1518,7 @@ type service struct {
 	encrypt     string
 	botOpenID   string
 	model       *openAIClient
+	hwsvc       hardwareActionClient
 	sessions    *sessionStore
 	executor    *sessionExecutor
 	deduper     *messageDeduper
@@ -1320,6 +1536,69 @@ func disabledReplyFor(userText string) string {
 		return disabledPingReply
 	}
 	return disabledModelReply
+}
+
+func renderHardwareActionResult(result hardwareActionResult) string {
+	if result.Status == "completed" {
+		switch result.Action {
+		case "camera-status":
+			if !result.CameraConfigured {
+				return "摄像头服务尚未配置，设备其他功能仍可使用。"
+			}
+			if result.CameraReady {
+				return fmt.Sprintf("摄像头正在运行，当前代次 %d。", result.Generation)
+			}
+			return fmt.Sprintf("摄像头服务正常，当前处于待机状态，代次 %d。", result.Generation)
+		case "camera-inspect-bounded":
+			return fmt.Sprintf("摄像头检查完成：%d×%d，共检查 %d 帧，当前已回到待机状态。",
+				result.Width, result.Height, result.Frames)
+		case "stop-all":
+			return "已执行停止指令；当前可控硬件已回到安全状态。"
+		default:
+			return "动作已完成。"
+		}
+	}
+	if result.Status == "rejected" {
+		switch result.Reason {
+		case "physical-gate-pending":
+			return "这个动作暂未执行：电机或喇叭还没有完成安全标定。"
+		case "duplicate-request":
+			return "这条动作请求已经处理过，为避免重复动作，本次没有再次执行。"
+		case "backend-not-configured":
+			return "摄像头后端尚未启用，这次没有执行检查。"
+		case "camera-not-cold", "action-busy":
+			return "硬件服务当前正忙，这次动作没有执行。"
+		case "expired", "deadline-too-far":
+			return "动作请求已过期，这次没有执行。"
+		case "service-stopping":
+			return "设备服务正在停止，这次动作没有执行。"
+		default:
+			return "硬件服务拒绝了这次动作，设备保持安全状态。"
+		}
+	}
+	return "硬件动作执行失败，设备已尽量回到安全状态。"
+}
+
+func (s *service) resolveModelReply(
+	ctx context.Context, messageID, modelReply string,
+) string {
+	action, directive, err := parseActionDirective(modelReply)
+	if err != nil {
+		log.Printf("model returned an invalid semantic action directive: %v", err)
+		return "模型返回了无效的硬件动作，设备没有执行。"
+	}
+	if !directive {
+		return modelReply
+	}
+	if s.hwsvc == nil {
+		return "硬件服务暂时不可用，动作没有执行。"
+	}
+	result, err := s.hwsvc.DoAction(ctx, messageID, action)
+	if err != nil {
+		log.Printf("hardware action failed before a bound result: %v", err)
+		return "硬件服务暂时不可用，动作没有执行。"
+	}
+	return renderHardwareActionResult(result)
 }
 
 type runtimeInterfaceFact struct {
@@ -1561,9 +1840,17 @@ func renderRuntimeEnvironment(facts runtimeEnvironmentFacts) string {
 	fmt.Fprintf(&builder, "- AI 推理：通过网络调用远程 OpenAI-compatible 模型 %s（mode=%s）；模型不在板端本地运行。\n",
 		facts.ModelName, facts.ModelMode)
 	builder.WriteString("- 当前聊天运行时已启用：飞书长连接、消息去重、持久 outbox、SSE 流式更新同一张卡片。\n")
-	builder.WriteString("- 当前未向模型开放：摄像头画面、电机、麦克风和扬声器控制；不得声称已经读取或控制这些硬件。\n")
+	builder.WriteString("- 硬件边界：模型只能选择固定语义动作；不能访问 MI、I2C、GPIO、电机寄存器、音频设备或文件路径。\n")
 	builder.WriteString("这不是外部知识库内容，而是当前设备进程的实时运行事实。")
 	return truncateRuntimeContext(builder.String())
+}
+
+func semanticActionSystemPrompt() string {
+	return `你运行在 P1F 桌宠的板端 PicoClaw 进程中。普通对话直接正常回答。
+当且仅当用户明确希望设备执行硬件相关动作时，只能输出一条严格指令，不能附加解释、Markdown 或其他文字：
+P1F_ACTION:<action>
+允许的 action 只有：camera-status、camera-inspect-bounded、look-left-small、look-right-small、look-up-small、look-down-small、center、nod、shake-head、play-cue、stop-all。
+你只能选择语义动作，不能生成或猜测 MI 参数、I2C 地址、GPIO、电机步数、速度寄存器、音频设备号或文件路径。动作是否执行以及真实结果由 p1f-hwsvc 决定；不要提前声称动作成功。`
 }
 
 func (s *service) modelSystemPrompt() string {
@@ -1573,9 +1860,9 @@ func (s *service) modelSystemPrompt() string {
 	runtimePrompt := renderRuntimeEnvironment(collectRuntimeEnvironment(s.cfg))
 	base := strings.TrimSpace(s.model.systemPrompt)
 	if base == "" {
-		return runtimePrompt
+		return runtimePrompt + "\n\n" + semanticActionSystemPrompt()
 	}
-	return base + "\n\n" + runtimePrompt
+	return base + "\n\n" + runtimePrompt + "\n\n" + semanticActionSystemPrompt()
 }
 
 func messageText(raw string) string {
@@ -3141,9 +3428,14 @@ func (s *service) processOutboxEntry(
 			modelCtx, modelCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
 			var onProgress func(string)
 			if ux != nil {
-				onProgress = func(content string) { ux.update(modelCtx, content) }
+				onProgress = func(content string) {
+					if !suppressActionDirectiveProgress(content) {
+						ux.update(modelCtx, content)
+					}
+				}
 			}
-			reply, err = s.model.completeWithProgress(modelCtx, messages, onProgress)
+			var modelReply string
+			modelReply, err = s.model.completeWithProgress(modelCtx, messages, onProgress)
 			modelCancel()
 			if err != nil {
 				if root.Err() != nil {
@@ -3154,6 +3446,10 @@ func (s *service) processOutboxEntry(
 				reply = "模型暂时不可用，请稍后再试。"
 			} else {
 				modelSucceeded = true
+				actionCtx, actionCancel := context.WithTimeout(
+					root, time.Duration(s.cfg.Hardware.ActionTimeoutMillis)*time.Millisecond)
+				reply = s.resolveModelReply(actionCtx, messageID, modelReply)
+				actionCancel()
 			}
 		}
 		entry, err = s.outbox.markAnswered(messageID, reply, modelSucceeded)
@@ -3276,6 +3572,11 @@ func (s *service) answerPrepared(
 	if modelErr != nil {
 		log.Printf("model request failed: %v", modelErr)
 		reply = "模型暂时不可用，请稍后再试。"
+	} else {
+		actionCtx, actionCancel := context.WithTimeout(
+			root, time.Duration(s.cfg.Hardware.ActionTimeoutMillis)*time.Millisecond)
+		reply = s.resolveModelReply(actionCtx, messageID, reply)
+		actionCancel()
 	}
 	sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
 	defer sendCancel()
@@ -3288,6 +3589,9 @@ func (s *service) answerPrepared(
 }
 
 func newService(cfg *config) (*service, error) {
+	if err := normalizeHardwareConfig(cfg); err != nil {
+		return nil, err
+	}
 	modelMode, err := normalizeModelMode(cfg.Model.Mode)
 	if err != nil {
 		return nil, err
@@ -3365,7 +3669,11 @@ func newService(cfg *config) (*service, error) {
 	}
 	return &service{
 		cfg: cfg, appSecret: appSecret, verify: verify, encrypt: encrypt,
-		model:     model,
+		model: model,
+		hwsvc: newUnixHardwareActionClient(
+			cfg.Hardware.SocketPath,
+			time.Duration(cfg.Hardware.ActionTimeoutMillis)*time.Millisecond,
+		),
 		sessions:  newSessionStore(cfg.Runtime.MaxContextRounds),
 		executor:  newSessionExecutor(),
 		deduper:   newMessageDeduper(),

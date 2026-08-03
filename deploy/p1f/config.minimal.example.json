@@ -18,5 +18,9 @@
     "state_dir": "env://P1F_RUNTIME_DIR",
     "ca_bundle": "env://P1F_CA_BUNDLE",
     "ntp_servers": ["ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"]
+  },
+  "hardware": {
+    "socket_path": "/var/run/p1f-hwsvc.sock",
+    "action_timeout_millis": 15000
   }
 }
