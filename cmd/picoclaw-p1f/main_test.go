@@ -1551,9 +1551,11 @@ func TestDiskOutboxEnforcesItemAndByteLimits(t *testing.T) {
 		}
 	})
 	t.Run("total bytes", func(t *testing.T) {
+		now := time.Now()
 		entry := outboxEntry{
 			Version: outboxVersion, State: outboxReceived, Order: 1,
 			MessageID: "one", ChatID: "chat", SessionKey: "p2p:sender", Text: []byte("x"),
+			RequestReceivedAt: now.UnixNano(), RequestExpiresAt: now.Add(activeRequestTTL).UnixNano(),
 		}
 		data, err := marshalOutboxEntry(entry, maxOutboxEntryBytes)
 		if err != nil {
@@ -2429,6 +2431,136 @@ func TestRecoverDurableActionIntentSkipsModelAndExecutesOnce(t *testing.T) {
 	}
 	if count, _ := reopened.stats(); count != 0 {
 		t.Fatalf("recovered action left %d active outbox entries", count)
+	}
+}
+
+func TestExpiredReceivedOutboxRestartDoesNotReplayModelOrSend(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	outbox, err := newDiskOutboxWithAllLimits(
+		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, deliveredTombstoneTTL, clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("expired-received", "do something")
+	if _, _, err := outbox.persistReceived(message); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(activeRequestTTL + time.Second)
+	reopened, err := newDiskOutboxWithAllLimits(
+		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, deliveredTombstoneTTL, clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelCalls atomic.Int32
+	var sendCalls atomic.Int32
+	svc := newOutboxTestService(t, reopened,
+		roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			modelCalls.Add(1)
+			return nil, errors.New("expired request must not call the model")
+		}),
+		roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sendCalls.Add(1)
+			return nil, errors.New("expired request must not send a stale reply")
+		}),
+	)
+	if err := svc.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, svc)
+	if modelCalls.Load() != 0 || sendCalls.Load() != 0 {
+		t.Fatalf("expired recovery model=%d send=%d", modelCalls.Load(), sendCalls.Load())
+	}
+	if count, _ := reopened.stats(); count != 0 {
+		t.Fatalf("expired recovery left %d active entries", count)
+	}
+	if count, _ := reopened.deliveredStats(); count != 1 {
+		t.Fatalf("expired recovery tombstones=%d, want 1", count)
+	}
+	if _, found, err := reopened.delivered(message.messageID); err != nil || !found {
+		t.Fatalf("expired delivered tombstone found=%v err=%v", found, err)
+	}
+}
+
+func TestExpiredDurableActionIntentNeverCallsHardware(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Unix(1_800_000_100, 0)
+	clock := func() time.Time { return now }
+	outbox, err := newDiskOutboxWithAllLimits(
+		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, deliveredTombstoneTTL, clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("expired-action-intent", "move")
+	if _, _, err := outbox.persistReceived(message); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.markActionIntent(message.messageID, "look-left-small"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(activeRequestTTL + time.Second)
+	svc := newOutboxTestService(t, outbox, nil,
+		roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("expired action must not send a stale reply")
+		}),
+	)
+	fake := &fakeHardwareActionClient{err: errors.New("expired action must not execute")}
+	svc.hwsvc = fake
+	if err := svc.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, svc)
+	if fake.calls != 0 {
+		t.Fatalf("expired action hardware calls=%d, want 0", fake.calls)
+	}
+	if count, _ := outbox.stats(); count != 0 {
+		t.Fatalf("expired action left %d active entries", count)
+	}
+}
+
+func TestLegacyReceivedOutboxWithoutLifetimeExpiresOnRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Unix(1_800_000_200, 0)
+	clock := func() time.Time { return now }
+	outbox, err := newDiskOutboxWithAllLimits(
+		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, deliveredTombstoneTTL, clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("legacy-no-lifetime", "legacy")
+	legacy := outboxEntry{
+		Version: outboxVersion, State: outboxReceived, Order: 1,
+		MessageID: message.messageID, ReplyUUID: messageUUID(message.messageID),
+		ACKStatus: p1fws.ACKPending, ChatID: message.chatID,
+		SessionKey: message.sessionKey, Text: []byte(message.text),
+	}
+	outbox.mu.Lock()
+	err = outbox.writeEntryLocked(legacy)
+	outbox.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := newDiskOutboxWithAllLimits(
+		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, deliveredTombstoneTTL, clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.pendingMessageIDs()) != 0 {
+		t.Fatalf("legacy request remained pending: %v", reopened.pendingMessageIDs())
+	}
+	if _, found, err := reopened.delivered(message.messageID); err != nil || !found {
+		t.Fatalf("legacy tombstone found=%v err=%v", found, err)
 	}
 }
 

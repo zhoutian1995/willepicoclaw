@@ -874,6 +874,7 @@ const (
 	maxOutboxBytes             = 192 * 1024
 	maxOutboxEntryBytes        = 64 * 1024
 	maxOutboxIDBytes           = 512
+	activeRequestTTL           = 2 * time.Minute
 	deliveredTombstoneTTL      = 24 * time.Hour
 	maxDeliveredEntries        = 1024
 	maxDeliveredBytes          = 2 * 1024 * 1024
@@ -2448,20 +2449,22 @@ const (
 )
 
 type outboxEntry struct {
-	Version        int             `json:"version"`
-	State          outboxState     `json:"state"`
-	Order          uint64          `json:"order,omitempty"`
-	MessageID      string          `json:"message_id"`
-	ReplyUUID      string          `json:"reply_uuid"`
-	ACKStatus      p1fws.ACKStatus `json:"ack_status"`
-	ChatID         string          `json:"chat_id,omitempty"`
-	SessionKey     string          `json:"session_key,omitempty"`
-	Text           []byte          `json:"text,omitempty"`
-	Answer         []byte          `json:"answer,omitempty"`
-	PersistHistory bool            `json:"persist_history,omitempty"`
-	Action         *durableAction  `json:"action,omitempty"`
-	DeliveredAt    int64           `json:"delivered_at_unix_nano,omitempty"`
-	ExpiresAt      int64           `json:"expires_at_unix_nano,omitempty"`
+	Version           int             `json:"version"`
+	State             outboxState     `json:"state"`
+	Order             uint64          `json:"order,omitempty"`
+	MessageID         string          `json:"message_id"`
+	ReplyUUID         string          `json:"reply_uuid"`
+	ACKStatus         p1fws.ACKStatus `json:"ack_status"`
+	ChatID            string          `json:"chat_id,omitempty"`
+	SessionKey        string          `json:"session_key,omitempty"`
+	Text              []byte          `json:"text,omitempty"`
+	Answer            []byte          `json:"answer,omitempty"`
+	PersistHistory    bool            `json:"persist_history,omitempty"`
+	Action            *durableAction  `json:"action,omitempty"`
+	RequestReceivedAt int64           `json:"request_received_at_unix_nano,omitempty"`
+	RequestExpiresAt  int64           `json:"request_expires_at_unix_nano,omitempty"`
+	DeliveredAt       int64           `json:"delivered_at_unix_nano,omitempty"`
+	ExpiresAt         int64           `json:"expires_at_unix_nano,omitempty"`
 }
 
 func companionStateForEntry(entry outboxEntry) companionState {
@@ -2583,6 +2586,23 @@ func validateDurableAction(messageID string, action *durableAction) error {
 	return nil
 }
 
+func validOutboxRequestLifetime(entry outboxEntry) bool {
+	if entry.RequestReceivedAt == 0 && entry.RequestExpiresAt == 0 {
+		return true
+	}
+	return entry.RequestReceivedAt > 0 && entry.RequestExpiresAt > entry.RequestReceivedAt
+}
+
+func outboxRequestExpired(entry outboxEntry, now time.Time) bool {
+	if entry.State != outboxReceived {
+		return false
+	}
+	if entry.RequestReceivedAt <= 0 || entry.RequestExpiresAt <= entry.RequestReceivedAt {
+		return true
+	}
+	return now.UnixNano() >= entry.RequestExpiresAt
+}
+
 func validateOutboxEntry(entry outboxEntry) error {
 	if entry.Version != outboxVersion {
 		return fmt.Errorf("unknown outbox version %d", entry.Version)
@@ -2598,6 +2618,9 @@ func validateOutboxEntry(entry outboxEntry) error {
 	}
 	if err := validateDurableAction(entry.MessageID, entry.Action); err != nil {
 		return err
+	}
+	if !validOutboxRequestLifetime(entry) {
+		return errors.New("outbox request lifetime is invalid")
 	}
 	switch entry.State {
 	case outboxReceived:
@@ -2662,6 +2685,9 @@ func validateOutboxEntry(entry outboxEntry) error {
 		if entry.ChatID != "" || entry.SessionKey != "" || len(entry.Text) != 0 ||
 			len(entry.Answer) != 0 || entry.PersistHistory || entry.Action != nil {
 			return errors.New("delivered tombstone contains message body or routing data")
+		}
+		if entry.RequestReceivedAt != 0 || entry.RequestExpiresAt != 0 {
+			return errors.New("delivered tombstone contains request lifetime")
 		}
 		if entry.DeliveredAt <= 0 || entry.ExpiresAt <= entry.DeliveredAt {
 			return errors.New("delivered tombstone has invalid lifetime")
@@ -2908,6 +2934,12 @@ func (o *diskOutbox) scanLocked() error {
 			removedFile = true
 			continue
 		}
+		if outboxRequestExpired(entry, o.now()) {
+			if err := o.expireReceivedEntryLocked(entry); err != nil {
+				return fmt.Errorf("expire stale outbox request %q: %w", fileName, err)
+			}
+			continue
+		}
 		if _, exists := o.records[entry.MessageID]; exists {
 			return fmt.Errorf("duplicate outbox message_id %q", entry.MessageID)
 		}
@@ -3071,6 +3103,39 @@ func (o *diskOutbox) writeEntryLocked(entry outboxEntry) error {
 	return nil
 }
 
+func (o *diskOutbox) expireReceivedEntryLocked(entry outboxEntry) error {
+	if entry.State != outboxReceived || entry.MessageID == "" {
+		return errors.New("only a received outbox request can expire")
+	}
+	now := o.now()
+	tombstone := outboxEntry{
+		Version: outboxVersion, State: outboxDelivered,
+		MessageID: entry.MessageID, ReplyUUID: entry.ReplyUUID, ACKStatus: entry.ACKStatus,
+		DeliveredAt: now.UnixNano(), ExpiresAt: now.Add(o.deliveredTTL).UnixNano(),
+	}
+	return o.writeEntryLocked(tombstone)
+}
+
+func (o *diskOutbox) expireReceived(messageID string) (bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists || record.state != outboxReceived {
+		return false, nil
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return false, err
+	}
+	if !outboxRequestExpired(entry, o.now()) {
+		return false, nil
+	}
+	if err := o.expireReceivedEntryLocked(entry); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (o *diskOutbox) persistReceived(message routedMessage) (outboxEntry, bool, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -3088,11 +3153,14 @@ func (o *diskOutbox) persistReceived(message routedMessage) (outboxEntry, bool, 
 	if o.nextOrder == 0 || o.nextOrder == ^uint64(0) {
 		return outboxEntry{}, false, errors.New("outbox order exhausted")
 	}
+	now := o.now()
 	entry := outboxEntry{
 		Version: outboxVersion, State: outboxReceived, Order: o.nextOrder,
 		MessageID: message.messageID, ReplyUUID: messageUUID(message.messageID),
 		ACKStatus: p1fws.ACKPending, ChatID: message.chatID,
 		SessionKey: message.sessionKey, Text: []byte(message.text),
+		RequestReceivedAt: now.UnixNano(),
+		RequestExpiresAt:  now.Add(activeRequestTTL).UnixNano(),
 	}
 	err := o.writeEntryLocked(entry)
 	if _, persisted := o.records[message.messageID]; persisted {
@@ -3663,6 +3731,17 @@ func (s *service) processOutboxEntry(
 	if entry.ChatID != chatID || entry.SessionKey != sessionKey || !bytes.Equal(entry.Text, []byte(userText)) {
 		log.Printf("outbox message %q changed before processing", messageID)
 		return false
+	}
+	if entry.State == outboxReceived {
+		expired, expireErr := s.outbox.expireReceived(messageID)
+		if expireErr != nil {
+			log.Printf("expire stale outbox request %q failed: %v", messageID, expireErr)
+			return false
+		}
+		if expired {
+			log.Printf("expired stale outbox request %q without model or hardware replay", messageID)
+			return true
+		}
 	}
 	historyReply := ""
 	persistHistory := false
