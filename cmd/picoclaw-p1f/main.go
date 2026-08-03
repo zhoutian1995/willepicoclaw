@@ -1974,6 +1974,20 @@ func deliveryBinding(messageID string) p1fws.Delivery {
 	return p1fws.Delivery{MessageID: messageID, ReplyUUID: messageUUID(messageID)}
 }
 
+func waitFeishuRetry(ctx context.Context, attempt int) error {
+	if attempt >= 2 {
+		return nil
+	}
+	timer := time.NewTimer(time.Duration(1<<attempt) * 200 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (s *service) sendText(ctx context.Context, chatID, text, messageID string) error {
 	if len(text) > maxFinalTextBytes {
 		return fmt.Errorf("%w: got=%d limit=%d", errFinalTextTooLarge, len(text), maxFinalTextBytes)
@@ -2000,6 +2014,9 @@ func (s *service) sendText(ctx context.Context, chatID, text, messageID string) 
 		token, err := s.tenantToken(ctx)
 		if err != nil {
 			lastErr = err
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -2011,12 +2028,18 @@ func (s *service) sendText(ctx context.Context, chatID, text, messageID string) 
 		resp, err := s.http.Do(req)
 		if err != nil {
 			lastErr = err
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		var result struct {
@@ -2037,12 +2060,8 @@ func (s *service) sendText(ctx context.Context, chatID, text, messageID string) 
 			} else {
 				lastErr = fmt.Errorf("feishu HTTP=%d", resp.StatusCode)
 			}
-			if attempt < 2 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Duration(1<<attempt) * 200 * time.Millisecond):
-				}
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
 			}
 			continue
 		}
@@ -2052,6 +2071,9 @@ func (s *service) sendText(ctx context.Context, chatID, text, messageID string) 
 		lastErr = fmt.Errorf("feishu HTTP=%d code=%d msg=%s", resp.StatusCode, result.Code, result.Msg)
 		if result.Code == 99991663 {
 			s.invalidateToken()
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		return lastErr
@@ -2085,6 +2107,9 @@ func (s *service) doFeishuJSON(
 		token, err := s.tenantToken(ctx)
 		if err != nil {
 			lastErr = err
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
@@ -2098,12 +2123,18 @@ func (s *service) doFeishuJSON(
 		resp, err := s.http.Do(req)
 		if err != nil {
 			lastErr = err
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		var decoded feishuAPIResult
@@ -2119,6 +2150,9 @@ func (s *service) doFeishuJSON(
 			s.invalidateToken()
 			lastErr = fmt.Errorf("feishu HTTP=%d code=%d msg=%s",
 				resp.StatusCode, decoded.Code, decoded.Msg)
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
+			}
 			continue
 		}
 		if retryableHTTP {
@@ -2128,12 +2162,8 @@ func (s *service) doFeishuJSON(
 			} else {
 				lastErr = fmt.Errorf("feishu HTTP=%d", resp.StatusCode)
 			}
-			if attempt < 2 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Duration(1<<attempt) * 200 * time.Millisecond):
-				}
+			if err := waitFeishuRetry(ctx, attempt); err != nil {
+				return err
 			}
 			continue
 		}

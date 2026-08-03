@@ -627,6 +627,31 @@ func TestOpenAIClientRetriesNonJSONServerError(t *testing.T) {
 	}
 }
 
+func TestOpenAIClientTransportBackoffHonorsContext(t *testing.T) {
+	attempts := 0
+	client := &openAIClient{
+		endpoint: "https://example.invalid/v1/chat/completions",
+		apiKey:   "test", model: "test", maxTokens: 32,
+		httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, errors.New("network unavailable")
+		})},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := client.complete(ctx, []chatMessage{{Role: "user", Content: "hello"}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("complete error = %v, want context deadline", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("transport attempts = %d, want 1 before canceled backoff", attempts)
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("canceled model backoff took %v", elapsed)
+	}
+}
+
 func TestOpenAIClientIncludesZeroTemperature(t *testing.T) {
 	temperature := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3613,6 +3638,54 @@ func TestSendTextRetriesNonJSONRateLimitAndServerErrors(t *testing.T) {
 				t.Fatalf("attempts = %d, want 3", attempts)
 			}
 		})
+	}
+}
+
+func TestSendTextTransportBackoffHonorsContext(t *testing.T) {
+	attempts := 0
+	svc := &service{
+		cfg: &config{}, token: "tenant-token", tokenTill: time.Now().Add(time.Hour),
+		http: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, errors.New("network unavailable")
+		})},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := svc.sendText(ctx, "chat-id", "reply", "message-id")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("sendText error = %v, want context deadline", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("transport attempts = %d, want 1 before canceled backoff", attempts)
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("canceled Feishu send backoff took %v", elapsed)
+	}
+}
+
+func TestDoFeishuJSONTransportBackoffHonorsContext(t *testing.T) {
+	attempts := 0
+	svc := &service{
+		cfg: &config{}, token: "tenant-token", tokenTill: time.Now().Add(time.Hour),
+		http: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, errors.New("network unavailable")
+		})},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := svc.doFeishuJSON(ctx, http.MethodPost, "https://example.invalid/feishu", nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("doFeishuJSON error = %v, want context deadline", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("transport attempts = %d, want 1 before canceled backoff", attempts)
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("canceled Feishu JSON backoff took %v", elapsed)
 	}
 }
 
