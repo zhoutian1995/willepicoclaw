@@ -4,10 +4,14 @@
     "app_secret": "file-env://P1F_DEVICE_STATE_DIR/secrets/feishu_app_secret",
     "verification_token": "",
     "encrypt_key": "",
+    "thinking_text": "👀 已读，正在思考…",
+    "reaction_emoji": "THUMBSUP",
     "is_lark": false
   },
   "model": {
-    "mode": "disabled"
+    "mode": "disabled",
+    "stream": false,
+    "stream_update_millis": 1000
   },
   "runtime": {
     "max_context_rounds": 8,

@@ -321,6 +321,100 @@ func TestOpenAIClientRejectsOversizedResponseAndReply(t *testing.T) {
 	}
 }
 
+func TestOpenAIClientStreamsSSEAndReportsProgress(t *testing.T) {
+	var sawStream bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		sawStream = string(request["stream"]) == "true" &&
+			r.Header.Get("Accept") == "text/event-stream"
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("test server does not support flushing")
+		}
+		for _, content := range []string{"流", "式", "回复"} {
+			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", content)
+			flusher.Flush()
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer server.Close()
+	client := &openAIClient{
+		endpoint: server.URL, apiKey: "test", model: "test", stream: true,
+		httpClient: server.Client(),
+	}
+	var progress []string
+	reply, err := client.completeWithProgress(
+		context.Background(), []chatMessage{{Role: "user", Content: "hello"}},
+		func(content string) { progress = append(progress, content) },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawStream {
+		t.Fatal("stream request fields were not sent")
+	}
+	if reply != "流式回复" {
+		t.Fatalf("stream reply = %q", reply)
+	}
+	want := []string{"流", "流式", "流式回复"}
+	if fmt.Sprint(progress) != fmt.Sprint(want) {
+		t.Fatalf("stream progress = %#v, want %#v", progress, want)
+	}
+}
+
+func TestOpenAIClientStreamingFallsBackToJSONResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w,
+			`{"choices":[{"message":{"role":"assistant","content":"fallback reply"}}]}`)
+	}))
+	defer server.Close()
+	client := &openAIClient{
+		endpoint: server.URL, apiKey: "test", model: "test", stream: true,
+		httpClient: server.Client(),
+	}
+	var progress []string
+	reply, err := client.completeWithProgress(
+		context.Background(), []chatMessage{{Role: "user", Content: "hello"}},
+		func(content string) { progress = append(progress, content) },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "fallback reply" || len(progress) != 1 || progress[0] != reply {
+		t.Fatalf("reply=%q progress=%#v", reply, progress)
+	}
+}
+
+func TestOpenAIClientDoesNotRetryAfterPartialStreamFailure(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {invalid}\n\n")
+	}))
+	defer server.Close()
+	client := &openAIClient{
+		endpoint: server.URL, apiKey: "test", model: "test", stream: true,
+		httpClient: server.Client(),
+	}
+	_, err := client.completeWithProgress(
+		context.Background(), []chatMessage{{Role: "user", Content: "hello"}}, func(string) {},
+	)
+	if err == nil {
+		t.Fatal("partial malformed stream was accepted")
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("partial stream attempts = %d, want 1", attempts.Load())
+	}
+}
+
 func TestStripMentions(t *testing.T) {
 	result := stripMentions("@_user_1 你好", []mentionEvent{{Key: "@_user_1"}})
 	if result != "你好" {
@@ -494,15 +588,26 @@ func TestLoadConfigModelModes(t *testing.T) {
 	}
 
 	legacy, err := loadConfig(writeConfig(t, map[string]any{
-		"api_base": "https://model.invalid/v1",
-		"api_key":  "file:///tmp/p1f-model-key",
-		"name":     "test",
+		"api_base":             "https://model.invalid/v1",
+		"api_key":              "file:///tmp/p1f-model-key",
+		"name":                 "test",
+		"stream":               true,
+		"stream_update_millis": 10,
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if legacy.Model.Mode != modelModeOpenAICompatible {
 		t.Fatalf("legacy model mode = %q", legacy.Model.Mode)
+	}
+	if !legacy.Model.Stream || legacy.Model.StreamUpdateMillis != 500 {
+		t.Fatalf("stream settings = enabled:%v interval:%d",
+			legacy.Model.Stream, legacy.Model.StreamUpdateMillis)
+	}
+	if legacy.Feishu.ThinkingText != "👀 已读，正在思考…" ||
+		legacy.Feishu.ReactionEmoji != "THUMBSUP" {
+		t.Fatalf("Feishu UX defaults = %q / %q",
+			legacy.Feishu.ThinkingText, legacy.Feishu.ReactionEmoji)
 	}
 
 	disabled, err := loadConfig(writeConfig(t, map[string]any{"mode": modelModeDisabled}))
@@ -1492,6 +1597,147 @@ func TestDisabledModeUsesDurableReplyWithoutModelOrHistory(t *testing.T) {
 				t.Fatalf("disabled session history count = %d", sessionCount)
 			}
 		})
+	}
+}
+
+func TestStreamingOutboxShowsReceivedCardAndPatchesFinalReply(t *testing.T) {
+	outbox := newTestOutbox(t)
+	modelTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Request:    req,
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"choices\":[{\"delta\":{\"content\":\"stream \"}}]}\n\n" +
+					"data: {\"choices\":[{\"delta\":{\"content\":\"reply\"}}]}\n\n" +
+					"data: [DONE]\n\n")),
+		}, nil
+	})
+	var reactionCalls, cardCreates, textCreates atomic.Int32
+	var patchMu sync.Mutex
+	var patchedCards []string
+	feishuTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		response := `{"code":0}`
+		switch {
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/reactions"):
+			reactionCalls.Add(1)
+			response = `{"code":0,"data":{"reaction_id":"reaction-1"}}`
+		case req.Method == http.MethodPost && req.URL.Path == "/open-apis/im/v1/messages":
+			var body map[string]string
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			if body["msg_type"] == "interactive" {
+				cardCreates.Add(1)
+				response = `{"code":0,"data":{"message_id":"placeholder-message"}}`
+			} else {
+				textCreates.Add(1)
+			}
+		case req.Method == http.MethodPatch && strings.HasSuffix(req.URL.Path, "/placeholder-message"):
+			var body map[string]string
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			patchMu.Lock()
+			patchedCards = append(patchedCards, body["content"])
+			patchMu.Unlock()
+		default:
+			return nil, fmt.Errorf("unexpected Feishu request: %s %s", req.Method, req.URL.String())
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
+			Body: io.NopCloser(strings.NewReader(response)),
+		}, nil
+	})
+	svc := newOutboxTestService(t, outbox, modelTransport, feishuTransport)
+	svc.model.stream = true
+	svc.cfg.Model.Stream = true
+	svc.cfg.Model.StreamUpdateMillis = 500
+	svc.cfg.Feishu.ThinkingText = "👀 已读，正在思考…"
+	svc.cfg.Feishu.ReactionEmoji = "THUMBSUP"
+
+	binding, err := svc.handlePayloadDelivery(
+		context.Background(), privateTextPayloadWithText("stream-ui", "hello"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_, found, loadErr := outbox.delivered(binding.MessageID)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("streaming reply was not durably delivered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	shutdownOutboxService(t, svc)
+	if reactionCalls.Load() != 1 || cardCreates.Load() != 1 || textCreates.Load() != 0 {
+		t.Fatalf("reaction=%d cards=%d texts=%d", reactionCalls.Load(), cardCreates.Load(), textCreates.Load())
+	}
+	patchMu.Lock()
+	defer patchMu.Unlock()
+	if len(patchedCards) < 2 {
+		t.Fatalf("patched cards = %d, want progress and final updates", len(patchedCards))
+	}
+	if !strings.Contains(patchedCards[0], "stream") ||
+		!strings.Contains(patchedCards[len(patchedCards)-1], "stream reply") ||
+		strings.Contains(patchedCards[len(patchedCards)-1], "▌") {
+		t.Fatalf("unexpected patched cards: %#v", patchedCards)
+	}
+}
+
+func TestStreamUXFallsBackToTextWhenThinkingCardIsUnavailable(t *testing.T) {
+	var reactionCalls, cardCalls, textCalls atomic.Int32
+	cfg := &config{}
+	cfg.Model.TimeoutSecs = 1
+	cfg.Model.StreamUpdateMillis = 500
+	cfg.Feishu.ThinkingText = "正在思考"
+	cfg.Feishu.ReactionEmoji = "THUMBSUP"
+	svc := &service{
+		cfg: cfg, ctx: context.Background(), token: "tenant-token",
+		tokenTill: time.Now().Add(time.Hour),
+		http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			status := http.StatusOK
+			body := `{"code":0}`
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/reactions"):
+				reactionCalls.Add(1)
+			case req.Method == http.MethodPost && req.URL.Path == "/open-apis/im/v1/messages":
+				var request map[string]string
+				if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+					return nil, err
+				}
+				if request["msg_type"] == "interactive" {
+					cardCalls.Add(1)
+					status = http.StatusBadRequest
+					body = `{"code":230001,"msg":"card unavailable"}`
+				} else {
+					textCalls.Add(1)
+				}
+			default:
+				return nil, fmt.Errorf("unexpected request: %s %s", req.Method, req.URL.String())
+			}
+			return &http.Response{
+				StatusCode: status, Header: make(http.Header), Request: req,
+				Body: io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})},
+	}
+	ux := svc.beginStreamUX(context.Background(), "chat-id", "message-id")
+	if ux.placeholderID != "" {
+		t.Fatalf("unexpected placeholder ID %q", ux.placeholderID)
+	}
+	if err := ux.finish(context.Background(), "chat-id", "message-id", "final reply"); err != nil {
+		t.Fatal(err)
+	}
+	if reactionCalls.Load() != 1 || cardCalls.Load() != 1 || textCalls.Load() != 1 {
+		t.Fatalf("reaction=%d card=%d text=%d", reactionCalls.Load(), cardCalls.Load(), textCalls.Load())
 	}
 }
 

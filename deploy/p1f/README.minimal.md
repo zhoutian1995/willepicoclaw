@@ -12,6 +12,39 @@ history and are never reported as model output. Omitted `model.mode` retains
 the existing `openai_compatible` behavior and requires `api_base`, `api_key`
 and `name`.
 
+For model-backed operation, set `model.stream=true`. The minimal runtime then
+requests OpenAI-compatible SSE (`stream:true` and `Accept: text/event-stream`),
+adds the configured best-effort Feishu reaction to the inbound message, sends
+one interactive `thinking_text` card, and patches that same card with the
+accumulated answer. Card updates are rate-limited by
+`model.stream_update_millis` (clamped to 500–5000 ms). If reaction permission,
+card creation, SSE, or card patching is unavailable, the durable outbox keeps
+the answer and falls back to a single ordinary text message.
+
+Example model fields:
+
+```json
+{
+  "feishu": {
+    "thinking_text": "👀 已读，正在思考…",
+    "reaction_emoji": "THUMBSUP"
+  },
+  "model": {
+    "mode": "openai_compatible",
+    "api_base": "https://provider.example/v1",
+    "api_key": "file-env://P1F_DEVICE_STATE_DIR/secrets/model_api_key",
+    "name": "provider-model-name",
+    "stream": true,
+    "stream_update_millis": 1000
+  }
+}
+```
+
+The reaction is a visible acknowledgement, not a human read receipt. The
+thinking card is the authoritative user-visible processing state. Only the
+final answer is committed to session history; partial chunks and message text
+are not written to normal logs.
+
 It intentionally excludes the general PicoClaw gateway, other channels, media,
 tools, skills, MCP, cron, SQLite, long-term memory, and self-update.
 

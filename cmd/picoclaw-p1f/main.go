@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -18,6 +19,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,6 +49,8 @@ const (
 	maxSecretFileBytes        = 64 * 1024
 	maxConfigFileBytes        = 256 * 1024
 	maxSystemPromptBytes      = 32 * 1024
+	maxThinkingTextBytes      = 512
+	maxReactionEmojiBytes     = 64
 	maxCustomHeaders          = 32
 	maxCustomHeaderSpecBytes  = 32 * 1024
 	maxCustomHeaderValueBytes = 64 * 1024
@@ -431,18 +435,22 @@ type config struct {
 		AppSecret         secret `json:"app_secret"`
 		VerificationToken secret `json:"verification_token"`
 		EncryptKey        secret `json:"encrypt_key"`
+		ThinkingText      string `json:"thinking_text"`
+		ReactionEmoji     string `json:"reaction_emoji"`
 		IsLark            bool   `json:"is_lark"`
 	} `json:"feishu"`
 	Model struct {
-		Mode          string            `json:"mode"`
-		APIBase       string            `json:"api_base"`
-		APIKey        secret            `json:"api_key"`
-		Name          string            `json:"name"`
-		SystemPrompt  string            `json:"system_prompt"`
-		TimeoutSecs   int               `json:"timeout_secs"`
-		MaxTokens     int               `json:"max_tokens"`
-		Temperature   float64           `json:"temperature"`
-		CustomHeaders map[string]secret `json:"custom_headers"`
+		Mode               string            `json:"mode"`
+		APIBase            string            `json:"api_base"`
+		APIKey             secret            `json:"api_key"`
+		Name               string            `json:"name"`
+		SystemPrompt       string            `json:"system_prompt"`
+		TimeoutSecs        int               `json:"timeout_secs"`
+		MaxTokens          int               `json:"max_tokens"`
+		Temperature        float64           `json:"temperature"`
+		Stream             bool              `json:"stream"`
+		StreamUpdateMillis int               `json:"stream_update_millis"`
+		CustomHeaders      map[string]secret `json:"custom_headers"`
 	} `json:"model"`
 	Runtime struct {
 		MaxContextRounds int      `json:"max_context_rounds"`
@@ -521,6 +529,18 @@ func loadConfig(path string) (*config, error) {
 	if cfg.Feishu.EncryptKey != "" {
 		return nil, errors.New("feishu encrypt_key must be empty in the P1F minimal runtime")
 	}
+	if len(cfg.Feishu.ThinkingText) > maxThinkingTextBytes {
+		return nil, fmt.Errorf("feishu thinking_text exceeds %d bytes", maxThinkingTextBytes)
+	}
+	if len(cfg.Feishu.ReactionEmoji) > maxReactionEmojiBytes {
+		return nil, fmt.Errorf("feishu reaction_emoji exceeds %d bytes", maxReactionEmojiBytes)
+	}
+	if cfg.Feishu.ThinkingText == "" {
+		cfg.Feishu.ThinkingText = "👀 已读，正在思考…"
+	}
+	if cfg.Feishu.ReactionEmoji == "" {
+		cfg.Feishu.ReactionEmoji = "THUMBSUP"
+	}
 	if cfg.Model.Mode == modelModeOpenAICompatible &&
 		(cfg.Model.APIBase == "" || cfg.Model.Name == "" || cfg.Model.APIKey == "") {
 		return nil, errors.New("model api_base, name and api_key are required")
@@ -536,6 +556,15 @@ func loadConfig(path string) (*config, error) {
 	}
 	if cfg.Model.MaxTokens > 4096 {
 		cfg.Model.MaxTokens = 4096
+	}
+	if cfg.Model.StreamUpdateMillis <= 0 {
+		cfg.Model.StreamUpdateMillis = 1000
+	}
+	if cfg.Model.StreamUpdateMillis < 500 {
+		cfg.Model.StreamUpdateMillis = 500
+	}
+	if cfg.Model.StreamUpdateMillis > 5000 {
+		cfg.Model.StreamUpdateMillis = 5000
 	}
 	if cfg.Runtime.MaxContextRounds <= 0 {
 		cfg.Runtime.MaxContextRounds = 8
@@ -1028,6 +1057,7 @@ type openAIClient struct {
 	systemPrompt  string
 	maxTokens     int
 	temperature   float64
+	stream        bool
 	customHeaders map[string]string
 	httpClient    *http.Client
 }
@@ -1037,6 +1067,7 @@ type completionRequest struct {
 	Messages    []chatMessage `json:"messages"`
 	MaxTokens   int           `json:"max_tokens,omitempty"`
 	Temperature float64       `json:"temperature"`
+	Stream      bool          `json:"stream,omitempty"`
 }
 
 type completionResponse struct {
@@ -1057,8 +1088,136 @@ func completionEndpoint(base string) string {
 }
 
 func (c *openAIClient) complete(ctx context.Context, messages []chatMessage) (string, error) {
+	return c.completeWithProgress(ctx, messages, nil)
+}
+
+func decodeCompletionResponse(data []byte) (string, error) {
+	if len(data) > maxModelResponseBytes {
+		return "", fmt.Errorf("%w: limit=%d", errModelResponseTooLarge, maxModelResponseBytes)
+	}
+	var decoded completionResponse
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return "", err
+	}
+	if decoded.Error != nil {
+		return "", errors.New(decoded.Error.Message)
+	}
+	if len(decoded.Choices) == 0 || strings.TrimSpace(decoded.Choices[0].Message.Content) == "" {
+		return "", errors.New("model returned an empty response")
+	}
+	reply := strings.TrimSpace(decoded.Choices[0].Message.Content)
+	if len(reply) > maxFinalTextBytes {
+		return "", fmt.Errorf("%w: got=%d limit=%d", errModelReplyTooLarge, len(reply), maxFinalTextBytes)
+	}
+	return reply, nil
+}
+
+func parseCompletionStream(
+	ctx context.Context,
+	reader io.Reader,
+	onProgress func(string),
+) (string, bool, error) {
+	var reply strings.Builder
+	var eventData strings.Builder
+	totalBytes := 0
+	emitted := false
+	done := false
+
+	processEvent := func(data string) error {
+		data = strings.TrimSpace(data)
+		if data == "" {
+			return nil
+		}
+		if data == "[DONE]" {
+			done = true
+			return nil
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return fmt.Errorf("decode model stream event: %w", err)
+		}
+		if chunk.Error != nil {
+			return errors.New(chunk.Error.Message)
+		}
+		if len(chunk.Choices) == 0 || chunk.Choices[0].Delta.Content == "" {
+			return nil
+		}
+		reply.WriteString(chunk.Choices[0].Delta.Content)
+		if reply.Len() > maxFinalTextBytes {
+			return fmt.Errorf("%w: got>%d limit=%d", errModelReplyTooLarge,
+				maxFinalTextBytes, maxFinalTextBytes)
+		}
+		emitted = true
+		if onProgress != nil {
+			onProgress(reply.String())
+		}
+		return nil
+	}
+
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), maxModelResponseBytes)
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return "", emitted, err
+		}
+		line := scanner.Text()
+		totalBytes += len(line) + 1
+		if totalBytes > maxModelResponseBytes {
+			return "", emitted, fmt.Errorf("%w: limit=%d", errModelResponseTooLarge,
+				maxModelResponseBytes)
+		}
+		if line == "" {
+			if err := processEvent(eventData.String()); err != nil {
+				return "", emitted, err
+			}
+			eventData.Reset()
+			if done {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data:")
+		data = strings.TrimPrefix(data, " ")
+		if eventData.Len() > 0 {
+			eventData.WriteByte('\n')
+		}
+		eventData.WriteString(data)
+	}
+	if err := scanner.Err(); err != nil {
+		return "", emitted, fmt.Errorf("read model stream: %w", err)
+	}
+	if eventData.Len() > 0 && !done {
+		if err := processEvent(eventData.String()); err != nil {
+			return "", emitted, err
+		}
+	}
+	final := strings.TrimSpace(reply.String())
+	if final == "" {
+		return "", emitted, errors.New("model returned an empty stream")
+	}
+	return final, emitted, nil
+}
+
+func (c *openAIClient) completeWithProgress(
+	ctx context.Context,
+	messages []chatMessage,
+	onProgress func(string),
+) (string, error) {
 	body, err := json.Marshal(completionRequest{
-		Model: c.model, Messages: messages, MaxTokens: c.maxTokens, Temperature: c.temperature,
+		Model: c.model, Messages: messages, MaxTokens: c.maxTokens,
+		Temperature: c.temperature, Stream: c.stream,
 	})
 	if err != nil {
 		return "", err
@@ -1081,6 +1240,9 @@ func (c *openAIClient) complete(ctx context.Context, messages []chatMessage) (st
 		}
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("Content-Type", "application/json")
+		if c.stream {
+			req.Header.Set("Accept", "text/event-stream")
+		}
 		for key, value := range c.customHeaders {
 			req.Header.Set(key, value)
 		}
@@ -1089,35 +1251,40 @@ func (c *openAIClient) complete(ctx context.Context, messages []chatMessage) (st
 			lastErr = err
 			continue
 		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("model HTTP %d", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			return "", fmt.Errorf("model HTTP %d", resp.StatusCode)
+		}
+		contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+		if c.stream && strings.Contains(contentType, "text/event-stream") {
+			reply, emitted, streamErr := parseCompletionStream(ctx, resp.Body, onProgress)
+			resp.Body.Close()
+			if streamErr == nil {
+				return reply, nil
+			}
+			if emitted {
+				return "", streamErr
+			}
+			lastErr = streamErr
+			continue
+		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModelResponseBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			continue
 		}
-		if len(data) > maxModelResponseBytes {
-			return "", fmt.Errorf("%w: limit=%d", errModelResponseTooLarge, maxModelResponseBytes)
+		reply, decodeErr := decodeCompletionResponse(data)
+		if decodeErr != nil {
+			return "", decodeErr
 		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("model HTTP %d", resp.StatusCode)
-			continue
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return "", fmt.Errorf("model HTTP %d", resp.StatusCode)
-		}
-		var decoded completionResponse
-		if err := json.Unmarshal(data, &decoded); err != nil {
-			return "", err
-		}
-		if decoded.Error != nil {
-			return "", errors.New(decoded.Error.Message)
-		}
-		if len(decoded.Choices) == 0 || strings.TrimSpace(decoded.Choices[0].Message.Content) == "" {
-			return "", errors.New("model returned an empty response")
-		}
-		reply := strings.TrimSpace(decoded.Choices[0].Message.Content)
-		if len(reply) > maxFinalTextBytes {
-			return "", fmt.Errorf("%w: got=%d limit=%d", errModelReplyTooLarge, len(reply), maxFinalTextBytes)
+		if c.stream && onProgress != nil {
+			onProgress(reply)
 		}
 		return reply, nil
 	}
@@ -1298,6 +1465,241 @@ func (s *service) sendText(ctx context.Context, chatID, text, messageID string) 
 		return errors.New("feishu send failed without an error")
 	}
 	return lastErr
+}
+
+type feishuAPIResult struct {
+	Code int    `json:"code"`
+	Msg  string `json:"msg"`
+	Data struct {
+		MessageID  string `json:"message_id"`
+		ReactionID string `json:"reaction_id"`
+	} `json:"data"`
+}
+
+func (s *service) doFeishuJSON(
+	ctx context.Context,
+	method, endpoint string,
+	body []byte,
+	result *feishuAPIResult,
+) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		token, err := s.tenantToken(ctx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := s.http.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		var decoded feishuAPIResult
+		decodeErr := json.Unmarshal(data, &decoded)
+		retryableHTTP := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		if decodeErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && decoded.Code == 0 {
+			if result != nil {
+				*result = decoded
+			}
+			return nil
+		}
+		if decodeErr == nil && decoded.Code == 99991663 {
+			s.invalidateToken()
+			lastErr = fmt.Errorf("feishu HTTP=%d code=%d msg=%s",
+				resp.StatusCode, decoded.Code, decoded.Msg)
+			continue
+		}
+		if retryableHTTP {
+			if decodeErr == nil {
+				lastErr = fmt.Errorf("feishu HTTP=%d code=%d msg=%s",
+					resp.StatusCode, decoded.Code, decoded.Msg)
+			} else {
+				lastErr = fmt.Errorf("feishu HTTP=%d", resp.StatusCode)
+			}
+			if attempt < 2 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Duration(1<<attempt) * 200 * time.Millisecond):
+				}
+			}
+			continue
+		}
+		if decodeErr != nil {
+			return decodeErr
+		}
+		return fmt.Errorf("feishu HTTP=%d code=%d msg=%s",
+			resp.StatusCode, decoded.Code, decoded.Msg)
+	}
+	if lastErr == nil {
+		return errors.New("feishu request failed without an error")
+	}
+	return lastErr
+}
+
+func buildFeishuMarkdownCard(content string) (string, error) {
+	card := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"body": map[string]any{
+			"elements": []map[string]any{{"tag": "markdown", "content": content}},
+		},
+	}
+	data, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (s *service) addReceivedReaction(ctx context.Context, messageID string) error {
+	emoji := strings.TrimSpace(s.cfg.Feishu.ReactionEmoji)
+	if emoji == "" || messageID == "" {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{
+		"reaction_type": map[string]string{"emoji_type": emoji},
+	})
+	if err != nil {
+		return err
+	}
+	endpoint := s.apiDomain() + "/open-apis/im/v1/messages/" +
+		url.PathEscape(messageID) + "/reactions"
+	return s.doFeishuJSON(ctx, http.MethodPost, endpoint, body, nil)
+}
+
+func (s *service) sendThinkingCard(
+	ctx context.Context,
+	chatID, sourceMessageID string,
+) (string, error) {
+	card, err := buildFeishuMarkdownCard(s.cfg.Feishu.ThinkingText)
+	if err != nil {
+		return "", err
+	}
+	body, err := json.Marshal(map[string]string{
+		"receive_id": chatID,
+		"msg_type":   "interactive",
+		"content":    card,
+		"uuid":       messageUUID(sourceMessageID) + "-stream",
+	})
+	if err != nil {
+		return "", err
+	}
+	endpoint := s.apiDomain() + "/open-apis/im/v1/messages?receive_id_type=chat_id"
+	var result feishuAPIResult
+	if err := s.doFeishuJSON(ctx, http.MethodPost, endpoint, body, &result); err != nil {
+		return "", err
+	}
+	if result.Data.MessageID == "" {
+		return "", errors.New("feishu thinking card returned an empty message_id")
+	}
+	return result.Data.MessageID, nil
+}
+
+func (s *service) patchThinkingCard(ctx context.Context, messageID, content string) error {
+	if len(content) > maxFinalTextBytes || !utf8.ValidString(content) {
+		return fmt.Errorf("%w: got=%d limit=%d", errFinalTextTooLarge,
+			len(content), maxFinalTextBytes)
+	}
+	card, err := buildFeishuMarkdownCard(content)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]string{"content": card})
+	if err != nil {
+		return err
+	}
+	endpoint := s.apiDomain() + "/open-apis/im/v1/messages/" + url.PathEscape(messageID)
+	return s.doFeishuJSON(ctx, http.MethodPatch, endpoint, body, nil)
+}
+
+type streamUX struct {
+	service       *service
+	placeholderID string
+	updateEvery   time.Duration
+	lastUpdate    time.Time
+	loggedFailure bool
+}
+
+func (s *service) beginStreamUX(
+	root context.Context,
+	chatID, messageID string,
+) *streamUX {
+	ux := &streamUX{
+		service: s, updateEvery: time.Duration(s.cfg.Model.StreamUpdateMillis) * time.Millisecond,
+	}
+	reactionCtx, reactionCancel := context.WithTimeout(root, 3*time.Second)
+	if err := s.addReceivedReaction(reactionCtx, messageID); err != nil {
+		log.Printf("feishu received reaction unavailable: %v", err)
+	}
+	reactionCancel()
+	cardCtx, cardCancel := context.WithTimeout(root, 5*time.Second)
+	placeholderID, err := s.sendThinkingCard(cardCtx, chatID, messageID)
+	cardCancel()
+	if err != nil {
+		log.Printf("feishu thinking card unavailable: %v", err)
+		return ux
+	}
+	ux.placeholderID = placeholderID
+	return ux
+}
+
+func (u *streamUX) update(root context.Context, content string) {
+	if u == nil || u.placeholderID == "" || strings.TrimSpace(content) == "" {
+		return
+	}
+	now := time.Now()
+	if !u.lastUpdate.IsZero() && now.Sub(u.lastUpdate) < u.updateEvery {
+		return
+	}
+	u.lastUpdate = now
+	preview := strings.TrimSpace(content)
+	if len(preview)+len("\n\n▌") <= maxFinalTextBytes {
+		preview += "\n\n▌"
+	}
+	ctx, cancel := context.WithTimeout(root, 5*time.Second)
+	err := u.service.patchThinkingCard(ctx, u.placeholderID, preview)
+	cancel()
+	if err != nil && !u.loggedFailure {
+		u.loggedFailure = true
+		log.Printf("feishu stream card update unavailable: %v", err)
+	}
+}
+
+func (u *streamUX) finish(
+	root context.Context,
+	chatID, messageID, content string,
+) error {
+	if u != nil && u.placeholderID != "" {
+		ctx, cancel := context.WithTimeout(root, 8*time.Second)
+		err := u.service.patchThinkingCard(ctx, u.placeholderID, content)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		log.Printf("feishu final card update failed; falling back to text: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(root,
+		time.Duration(u.service.cfg.Model.TimeoutSecs)*time.Second)
+	defer cancel()
+	return u.service.sendText(ctx, chatID, content, messageID)
 }
 
 func (s *service) apiDomain() string {
@@ -2473,6 +2875,10 @@ func (s *service) processOutboxEntry(
 	if s.model != nil && sessionReady {
 		defer func() { s.sessions.finish(sessionKey, userText, historyReply, persistHistory) }()
 	}
+	var ux *streamUX
+	if s.model != nil && s.model.stream {
+		ux = s.beginStreamUX(root, chatID, messageID)
+	}
 
 	if entry.State == outboxReceived {
 		reply := disabledReplyFor(userText)
@@ -2481,7 +2887,11 @@ func (s *service) processOutboxEntry(
 			reply = "当前会话较多，请稍后再试。"
 		} else if s.model != nil {
 			modelCtx, modelCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
-			reply, err = s.model.complete(modelCtx, messages)
+			var onProgress func(string)
+			if ux != nil {
+				onProgress = func(content string) { ux.update(modelCtx, content) }
+			}
+			reply, err = s.model.completeWithProgress(modelCtx, messages, onProgress)
 			modelCancel()
 			if err != nil {
 				if root.Err() != nil {
@@ -2502,9 +2912,14 @@ func (s *service) processOutboxEntry(
 	}
 
 	reply := string(entry.Answer)
-	sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
-	sendErr := s.sendText(sendCtx, chatID, reply, messageID)
-	sendCancel()
+	var sendErr error
+	if ux != nil {
+		sendErr = ux.finish(root, chatID, messageID, reply)
+	} else {
+		sendCtx, sendCancel := context.WithTimeout(root, time.Duration(s.cfg.Model.TimeoutSecs)*time.Second)
+		sendErr = s.sendText(sendCtx, chatID, reply, messageID)
+		sendCancel()
+	}
 	if sendErr != nil {
 		log.Printf("feishu send failed: %v", sendErr)
 		return false
@@ -2691,8 +3106,9 @@ func newService(cfg *config) (*service, error) {
 		model = &openAIClient{
 			endpoint: completionEndpoint(cfg.Model.APIBase), apiKey: apiKey, model: cfg.Model.Name,
 			systemPrompt: cfg.Model.SystemPrompt, maxTokens: cfg.Model.MaxTokens,
-			temperature: cfg.Model.Temperature, customHeaders: customHeaders,
-			httpClient: &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport.Clone()},
+			temperature: cfg.Model.Temperature, stream: cfg.Model.Stream,
+			customHeaders: customHeaders,
+			httpClient:    &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport.Clone()},
 		}
 	}
 	return &service{
