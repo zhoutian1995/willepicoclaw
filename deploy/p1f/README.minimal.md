@@ -30,6 +30,16 @@ hwsvc generation, and displays only the bound hwsvc result. Normal text answers
 retain the existing SSE streaming behavior. The model cannot provide MI, I2C,
 GPIO, motor, audio or file-system parameters.
 
+The durable outbox also records the companion transition for hardware work:
+`interpreting -> action intent -> bound action result -> responding`. The
+intent is fsynced before the Unix-socket request and the bound hwsvc result is
+fsynced before the Feishu reply. Recovery never calls the model again for a
+stored intent. A transport failure with an uncertain hardware outcome becomes
+a durable, user-visible failure and is not automatically retried. This keeps a
+single Feishu message from repeating a physical action after process restart.
+On runtime shutdown PicoClaw cancels in-flight network waits and issues a
+bounded `stop-all` before the launcher stops `p1f-hwsvc`.
+
 Hardware client fields are optional and default to:
 
 ```json

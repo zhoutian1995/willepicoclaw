@@ -167,7 +167,14 @@ func (f *fakeHardwareActionClient) DoAction(
 	f.calls++
 	f.messageID = messageID
 	f.action = action
-	return f.result, f.err
+	result := f.result
+	if result.RequestID == "" {
+		result.RequestID = hardwareActionRequestID(messageID)
+	}
+	if result.Action == "" {
+		result.Action = action
+	}
+	return result, f.err
 }
 
 func TestResolveModelReplyExecutesOnlyBoundSemanticAction(t *testing.T) {
@@ -259,6 +266,93 @@ func TestUnixHardwareActionClientRetriesOneStaleGeneration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestUnixHardwareActionClientCancellationClosesConnection(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "hwsvc.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	requestSeen := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	writeResult := make(chan error, 1)
+	go func() {
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			writeResult <- acceptErr
+			return
+		}
+		defer connection.Close()
+		if _, readErr := bufio.NewReader(connection).ReadString('\n'); readErr != nil {
+			writeResult <- readErr
+			return
+		}
+		close(requestSeen)
+		<-releaseWrite
+		_, writeErr := io.WriteString(connection,
+			`{"ok":true,"service":"p1f-hwsvc","action_protocol_version":1,`+
+				`"request_id":"unused","action":"camera-status","status":"completed",`+
+				`"reason":"ok","generation":0}`)
+		writeResult <- writeErr
+	}()
+	client := newUnixHardwareActionClient(socketPath, 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, callErr := client.DoAction(ctx, "cancel-connection", "camera-status")
+		result <- callErr
+	}()
+	select {
+	case <-requestSeen:
+	case <-time.After(time.Second):
+		t.Fatal("hardware request was not observed")
+	}
+	cancel()
+	select {
+	case callErr := <-result:
+		if callErr == nil {
+			t.Fatal("canceled hardware request unexpectedly succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled hardware request did not unblock")
+	}
+	close(releaseWrite)
+	select {
+	case writeErr := <-writeResult:
+		if writeErr == nil {
+			t.Fatal("server write unexpectedly succeeded after client cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe the closed connection")
+	}
+}
+
+type fakeShutdownHardwareClient struct {
+	fakeHardwareActionClient
+	stopCalls int
+	stopErr   error
+}
+
+func (f *fakeShutdownHardwareClient) StopAll(context.Context) error {
+	f.stopCalls++
+	return f.stopErr
+}
+
+func TestStopHardwareForShutdownIsBoundedAndIssuedOnce(t *testing.T) {
+	fake := &fakeShutdownHardwareClient{}
+	svc := &service{hwsvc: fake}
+	if err := stopHardwareForShutdown(svc, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if fake.stopCalls != 1 {
+		t.Fatalf("stop-all calls=%d", fake.stopCalls)
+	}
+	fake.stopErr = errors.New("hwsvc unavailable")
+	if err := stopHardwareForShutdown(svc, time.Second); err == nil || fake.stopCalls != 2 {
+		t.Fatalf("stop-all error=%v calls=%d", err, fake.stopCalls)
 	}
 }
 
@@ -2245,6 +2339,143 @@ func TestOutboxModelActionUsesHWServiceAndPersistsOnlyBoundResult(t *testing.T) 
 		strings.Contains(history.messages[1].Content, actionDirectivePrefix) ||
 		history.messages[1].Content != sentText {
 		t.Fatalf("action history=%#v sent=%q", history, sentText)
+	}
+}
+
+func TestDurableCompanionActionTransitionsSurviveRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	outbox, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("durable-action", "look")
+	entry, _, err := outbox.persistReceived(message)
+	if err != nil || companionStateForEntry(entry) != companionInterpreting {
+		t.Fatalf("received state=%q err=%v", companionStateForEntry(entry), err)
+	}
+	entry, err = outbox.markActionIntent(message.messageID, "camera-status")
+	if err != nil || companionStateForEntry(entry) != companionActing {
+		t.Fatalf("intent state=%q err=%v", companionStateForEntry(entry), err)
+	}
+	reopened, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err = reopened.load(message.messageID)
+	if err != nil || companionStateForEntry(entry) != companionActing ||
+		entry.Action.RequestID != hardwareActionRequestID(message.messageID) {
+		t.Fatalf("reopened intent=%+v state=%q err=%v", entry.Action, companionStateForEntry(entry), err)
+	}
+	result := hardwareActionResult{
+		OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
+		RequestID: entry.Action.RequestID, Action: entry.Action.Action,
+		Status: "completed", Reason: "ok", Generation: 4, CameraState: "cold",
+		CameraConfigured: true,
+	}
+	entry, err = reopened.markActionResult(message.messageID, result)
+	if err != nil || companionStateForEntry(entry) != companionResponding {
+		t.Fatalf("result state=%q err=%v", companionStateForEntry(entry), err)
+	}
+	reopenedAgain, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err = reopenedAgain.load(message.messageID)
+	if err != nil || entry.Action == nil || entry.Action.Result == nil || *entry.Action.Result != result {
+		t.Fatalf("reopened result=%+v err=%v", entry.Action, err)
+	}
+	entry, err = reopenedAgain.markAnswered(message.messageID, renderHardwareActionResult(result), true)
+	if err != nil || companionStateForEntry(entry) != companionResponding {
+		t.Fatalf("answered state=%q err=%v", companionStateForEntry(entry), err)
+	}
+}
+
+func TestRecoverDurableActionIntentSkipsModelAndExecutesOnce(t *testing.T) {
+	stateDir := t.TempDir()
+	outbox, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("recover-action-intent", "inspect")
+	if _, _, err := outbox.persistReceived(message); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.markActionIntent(message.messageID, "camera-inspect-bounded"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelCalls atomic.Int32
+	modelTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		modelCalls.Add(1)
+		return nil, errors.New("model must not be called for durable action recovery")
+	})
+	svc := newOutboxTestService(t, reopened, modelTransport, nil)
+	fake := &fakeHardwareActionClient{result: hardwareActionResult{
+		OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
+		Status: "completed", Reason: "ok", Generation: 2, CameraState: "cold",
+		CameraConfigured: true, Frames: 16, Width: 640, Height: 352,
+	}}
+	svc.hwsvc = fake
+	if err := svc.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, svc)
+	if modelCalls.Load() != 0 || fake.calls != 1 || fake.messageID != message.messageID {
+		t.Fatalf("model calls=%d hardware calls=%d message=%q",
+			modelCalls.Load(), fake.calls, fake.messageID)
+	}
+	if count, _ := reopened.stats(); count != 0 {
+		t.Fatalf("recovered action left %d active outbox entries", count)
+	}
+}
+
+func TestUncertainActionIsDurableAndNeverAutomaticallyRetried(t *testing.T) {
+	stateDir := t.TempDir()
+	outbox, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("uncertain-action", "move")
+	if _, _, err := outbox.persistReceived(message); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.markActionIntent(message.messageID, "look-left-small"); err != nil {
+		t.Fatal(err)
+	}
+	failingSend := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest, Header: make(http.Header), Request: req,
+			Body: io.NopCloser(strings.NewReader(`{"code":1,"msg":"retry later"}`)),
+		}, nil
+	})
+	first := newOutboxTestService(t, outbox, nil, failingSend)
+	firstHW := &fakeHardwareActionClient{err: errors.New("connection lost after request write")}
+	first.hwsvc = firstHW
+	if err := first.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, first)
+	entry, err := outbox.load(message.messageID)
+	if err != nil || entry.State != outboxAnswered || entry.Action == nil ||
+		entry.Action.State != durableActionUncertain || entry.PersistHistory {
+		t.Fatalf("uncertain entry=%+v err=%v", entry, err)
+	}
+	reopened, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := newOutboxTestService(t, reopened, nil, nil)
+	secondHW := &fakeHardwareActionClient{err: errors.New("must not be called")}
+	second.hwsvc = secondHW
+	if err := second.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, second)
+	if firstHW.calls != 1 || secondHW.calls != 0 {
+		t.Fatalf("hardware calls first=%d second=%d", firstHW.calls, secondHW.calls)
 	}
 }
 

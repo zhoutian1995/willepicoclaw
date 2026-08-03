@@ -36,7 +36,7 @@ import (
 	"github.com/sipeed/picoclaw/internal/p1fws"
 )
 
-const version = "p1f-minimal-4"
+const version = "p1f-minimal-5"
 
 const (
 	modelModeOpenAICompatible = "openai_compatible"
@@ -1382,16 +1382,31 @@ type hardwareActionResult struct {
 	LumaDeltaMeanX1000    uint64 `json:"luma_delta_mean_x1000"`
 }
 
+type durableActionState string
+
+const (
+	durableActionIntent    durableActionState = "intent"
+	durableActionResult    durableActionState = "result"
+	durableActionUncertain durableActionState = "uncertain"
+)
+
+type durableAction struct {
+	State     durableActionState    `json:"state"`
+	RequestID string                `json:"request_id"`
+	Action    string                `json:"action"`
+	Result    *hardwareActionResult `json:"result,omitempty"`
+}
+
 type hardwareActionClient interface {
 	DoAction(context.Context, string, string) (hardwareActionResult, error)
 }
 
 type unixHardwareActionClient struct {
-	path       string
-	timeout    time.Duration
-	mu         sync.Mutex
-	generation uint
-	now        func() time.Time
+	path         string
+	timeout      time.Duration
+	generationMu sync.Mutex
+	generation   uint
+	now          func() time.Time
 }
 
 func newUnixHardwareActionClient(path string, timeout time.Duration) *unixHardwareActionClient {
@@ -1417,6 +1432,10 @@ func validHardwareActionResult(result hardwareActionResult, requestID, action st
 	case "completed":
 		if !result.OK || result.Reason != "ok" {
 			return errors.New("hardware service completed result is inconsistent")
+		}
+	case "accepted":
+		if !result.OK || result.Action != "stop-all" || result.Reason != "cancellation-requested" {
+			return errors.New("hardware service accepted result is inconsistent")
 		}
 	case "rejected", "failed":
 		if result.OK {
@@ -1450,6 +1469,15 @@ func (c *unixHardwareActionClient) exchange(
 		return hardwareActionResult{}, fmt.Errorf("connect hardware service: %w", err)
 	}
 	defer connection.Close()
+	cancelWatchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = connection.Close()
+		case <-cancelWatchDone:
+		}
+	}()
+	defer close(cancelWatchDone)
 	if err := connection.SetDeadline(deadline); err != nil {
 		return hardwareActionResult{}, fmt.Errorf("set hardware service deadline: %w", err)
 	}
@@ -1490,14 +1518,17 @@ func (c *unixHardwareActionClient) DoAction(
 		return hardwareActionResult{}, errors.New("hardware action is not allowlisted")
 	}
 	requestID := hardwareActionRequestID(messageID)
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	for attempt := 0; attempt < 2; attempt++ {
-		result, err := c.exchange(ctx, requestID, action, c.generation)
+		c.generationMu.Lock()
+		generation := c.generation
+		c.generationMu.Unlock()
+		result, err := c.exchange(ctx, requestID, action, generation)
 		if err != nil {
 			return hardwareActionResult{}, err
 		}
+		c.generationMu.Lock()
 		c.generation = result.Generation
+		c.generationMu.Unlock()
 		if result.Status == "rejected" && result.Reason == "stale-generation" {
 			if attempt == 0 {
 				continue
@@ -1507,6 +1538,18 @@ func (c *unixHardwareActionClient) DoAction(
 		return result, nil
 	}
 	return hardwareActionResult{}, errors.New("hardware generation did not converge")
+}
+
+func (c *unixHardwareActionClient) StopAll(ctx context.Context) error {
+	messageID := fmt.Sprintf("runtime-stop-%d-%d", os.Getpid(), c.now().UnixNano())
+	result, err := c.DoAction(ctx, messageID, "stop-all")
+	if err != nil {
+		return err
+	}
+	if result.Status != "completed" && result.Status != "accepted" {
+		return fmt.Errorf("stop-all was not accepted: %s", result.Reason)
+	}
+	return nil
 }
 
 type service struct {
@@ -1539,6 +1582,9 @@ func disabledReplyFor(userText string) string {
 }
 
 func renderHardwareActionResult(result hardwareActionResult) string {
+	if result.Status == "accepted" && result.Action == "stop-all" {
+		return "停止请求已发送，设备正在释放可控硬件。"
+	}
 	if result.Status == "completed" {
 		switch result.Action {
 		case "camera-status":
@@ -1599,6 +1645,15 @@ func (s *service) resolveModelReply(
 		return "硬件服务暂时不可用，动作没有执行。"
 	}
 	return renderHardwareActionResult(result)
+}
+
+func parseModelAction(modelReply string) (string, bool, string) {
+	action, directive, err := parseActionDirective(modelReply)
+	if err != nil {
+		log.Printf("model returned an invalid semantic action directive: %v", err)
+		return "", false, "模型返回了无效的硬件动作，设备没有执行。"
+	}
+	return action, directive, ""
 }
 
 type runtimeInterfaceFact struct {
@@ -2383,6 +2438,15 @@ const (
 	outboxDelivered outboxState = "delivered"
 )
 
+type companionState string
+
+const (
+	companionIdle         companionState = "idle"
+	companionInterpreting companionState = "interpreting"
+	companionActing       companionState = "acting"
+	companionResponding   companionState = "responding"
+)
+
 type outboxEntry struct {
 	Version        int             `json:"version"`
 	State          outboxState     `json:"state"`
@@ -2395,8 +2459,28 @@ type outboxEntry struct {
 	Text           []byte          `json:"text,omitempty"`
 	Answer         []byte          `json:"answer,omitempty"`
 	PersistHistory bool            `json:"persist_history,omitempty"`
+	Action         *durableAction  `json:"action,omitempty"`
 	DeliveredAt    int64           `json:"delivered_at_unix_nano,omitempty"`
 	ExpiresAt      int64           `json:"expires_at_unix_nano,omitempty"`
+}
+
+func companionStateForEntry(entry outboxEntry) companionState {
+	switch entry.State {
+	case outboxDelivered:
+		return companionIdle
+	case outboxAnswered:
+		return companionResponding
+	case outboxReceived:
+		if entry.Action == nil {
+			return companionInterpreting
+		}
+		if entry.Action.State == durableActionIntent {
+			return companionActing
+		}
+		return companionResponding
+	default:
+		return companionResponding
+	}
 }
 
 type outboxRecord struct {
@@ -2470,6 +2554,35 @@ func normalizeOutboxEntry(entry *outboxEntry) {
 	}
 }
 
+func validateDurableAction(messageID string, action *durableAction) error {
+	if action == nil {
+		return nil
+	}
+	if action.RequestID != hardwareActionRequestID(messageID) || !allowedSemanticAction(action.Action) {
+		return errors.New("outbox action binding is invalid")
+	}
+	switch action.State {
+	case durableActionIntent:
+		if action.Result != nil {
+			return errors.New("outbox action intent contains a result")
+		}
+	case durableActionResult:
+		if action.Result == nil {
+			return errors.New("outbox action result is missing")
+		}
+		if err := validHardwareActionResult(*action.Result, action.RequestID, action.Action); err != nil {
+			return fmt.Errorf("outbox action result is invalid: %w", err)
+		}
+	case durableActionUncertain:
+		if action.Result != nil {
+			return errors.New("uncertain outbox action contains a result")
+		}
+	default:
+		return fmt.Errorf("unknown durable action state %q", action.State)
+	}
+	return nil
+}
+
 func validateOutboxEntry(entry outboxEntry) error {
 	if entry.Version != outboxVersion {
 		return fmt.Errorf("unknown outbox version %d", entry.Version)
@@ -2483,6 +2596,9 @@ func validateOutboxEntry(entry outboxEntry) error {
 	if !validACKStatus(entry.ACKStatus) {
 		return fmt.Errorf("invalid outbox ACK status %q", entry.ACKStatus)
 	}
+	if err := validateDurableAction(entry.MessageID, entry.Action); err != nil {
+		return err
+	}
 	switch entry.State {
 	case outboxReceived:
 		if entry.Order == 0 {
@@ -2493,8 +2609,19 @@ func validateOutboxEntry(entry outboxEntry) error {
 			len(entry.Text) == 0 || len(entry.Text) > maxIncomingTextBytes || !utf8.Valid(entry.Text) {
 			return errors.New("received outbox routing or text is empty, invalid, or oversized")
 		}
-		if len(entry.Answer) != 0 || entry.PersistHistory {
+		if len(entry.Answer) != 0 {
 			return errors.New("received outbox entry contains answered fields")
+		}
+		if entry.Action == nil && entry.PersistHistory {
+			return errors.New("uninterpreted outbox entry persists history")
+		}
+		if entry.Action != nil {
+			if entry.Action.State == durableActionUncertain {
+				return errors.New("received outbox entry contains uncertain action")
+			}
+			if !entry.PersistHistory {
+				return errors.New("durable action intent lost model-success binding")
+			}
 		}
 		if entry.DeliveredAt != 0 || entry.ExpiresAt != 0 {
 			return errors.New("received outbox entry contains tombstone times")
@@ -2511,6 +2638,20 @@ func validateOutboxEntry(entry outboxEntry) error {
 		if len(entry.Answer) == 0 || len(entry.Answer) > maxFinalTextBytes || !utf8.Valid(entry.Answer) {
 			return errors.New("answered outbox entry has an invalid answer")
 		}
+		if entry.Action != nil {
+			switch entry.Action.State {
+			case durableActionResult:
+				if !entry.PersistHistory {
+					return errors.New("answered action result lost model-success binding")
+				}
+			case durableActionUncertain:
+				if entry.PersistHistory {
+					return errors.New("uncertain action must not enter model history")
+				}
+			default:
+				return errors.New("answered outbox entry contains unfinished action")
+			}
+		}
 		if entry.DeliveredAt != 0 || entry.ExpiresAt != 0 {
 			return errors.New("answered outbox entry contains tombstone times")
 		}
@@ -2519,7 +2660,7 @@ func validateOutboxEntry(entry outboxEntry) error {
 			return errors.New("delivered tombstone must not retain outbox order")
 		}
 		if entry.ChatID != "" || entry.SessionKey != "" || len(entry.Text) != 0 ||
-			len(entry.Answer) != 0 || entry.PersistHistory {
+			len(entry.Answer) != 0 || entry.PersistHistory || entry.Action != nil {
 			return errors.New("delivered tombstone contains message body or routing data")
 		}
 		if entry.DeliveredAt <= 0 || entry.ExpiresAt <= entry.DeliveredAt {
@@ -2554,6 +2695,20 @@ func outboxEntryCharge(entry outboxEntry, size, maxEntryBytes int64) (int64, err
 	worstAnswered.State = outboxAnswered
 	worstAnswered.Answer = make([]byte, maxFinalTextBytes)
 	worstAnswered.PersistHistory = true
+	if worstAnswered.Action != nil {
+		worstAnswered.Action = &durableAction{
+			State: durableActionResult, RequestID: worstAnswered.Action.RequestID,
+			Action: worstAnswered.Action.Action,
+			Result: &hardwareActionResult{
+				OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
+				RequestID: worstAnswered.Action.RequestID, Action: worstAnswered.Action.Action,
+				Status: "completed", Reason: "ok", Generation: ^uint(0),
+				CameraState: strings.Repeat("x", 64), CameraReady: true, CameraConfigured: true,
+				Frames: ^uint(0), Width: ^uint(0), Height: ^uint(0),
+				AverageIntervalUS: ^uint64(0), LumaMean: ^uint64(0), LumaDeltaMeanX1000: ^uint64(0),
+			},
+		}
+	}
 	data, err := marshalOutboxEntry(worstAnswered, maxEntryBytes)
 	if err != nil {
 		return 0, fmt.Errorf("reserve worst-case outbox answer: %w", err)
@@ -2998,6 +3153,106 @@ func (o *diskOutbox) markAnswered(messageID, answer string, persistHistory bool)
 	return entry, nil
 }
 
+func (o *diskOutbox) markActionIntent(messageID, action string) (outboxEntry, error) {
+	if !allowedSemanticAction(action) {
+		return outboxEntry{}, errors.New("cannot persist a non-allowlisted action")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists {
+		return outboxEntry{}, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, err
+	}
+	requestID := hardwareActionRequestID(messageID)
+	if entry.Action != nil {
+		if entry.Action.RequestID != requestID || entry.Action.Action != action {
+			return outboxEntry{}, fmt.Errorf("outbox action intent %q changed", messageID)
+		}
+		return entry, nil
+	}
+	if entry.State != outboxReceived {
+		return outboxEntry{}, fmt.Errorf("outbox message %q cannot add action intent from %q", messageID, entry.State)
+	}
+	entry.Action = &durableAction{
+		State: durableActionIntent, RequestID: requestID, Action: action,
+	}
+	entry.PersistHistory = true
+	if err := o.writeEntryLocked(entry); err != nil {
+		return outboxEntry{}, err
+	}
+	return entry, nil
+}
+
+func (o *diskOutbox) markActionResult(messageID string, result hardwareActionResult) (outboxEntry, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists {
+		return outboxEntry{}, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, err
+	}
+	if entry.State != outboxReceived || entry.Action == nil {
+		return outboxEntry{}, fmt.Errorf("outbox message %q has no active action intent", messageID)
+	}
+	if err := validHardwareActionResult(result, entry.Action.RequestID, entry.Action.Action); err != nil {
+		return outboxEntry{}, err
+	}
+	if entry.Action.State == durableActionResult {
+		if entry.Action.Result == nil || *entry.Action.Result != result {
+			return outboxEntry{}, fmt.Errorf("outbox action result %q changed", messageID)
+		}
+		return entry, nil
+	}
+	if entry.Action.State != durableActionIntent {
+		return outboxEntry{}, fmt.Errorf("outbox action %q cannot complete from %q", messageID, entry.Action.State)
+	}
+	entry.Action.State = durableActionResult
+	entry.Action.Result = &result
+	if err := o.writeEntryLocked(entry); err != nil {
+		return outboxEntry{}, err
+	}
+	return entry, nil
+}
+
+func (o *diskOutbox) markActionUncertain(messageID, answer string) (outboxEntry, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists {
+		return outboxEntry{}, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, err
+	}
+	if entry.State == outboxAnswered && entry.Action != nil &&
+		entry.Action.State == durableActionUncertain {
+		if !bytes.Equal(entry.Answer, []byte(answer)) || entry.PersistHistory {
+			return outboxEntry{}, fmt.Errorf("uncertain outbox action %q changed", messageID)
+		}
+		return entry, nil
+	}
+	if entry.State != outboxReceived || entry.Action == nil ||
+		entry.Action.State != durableActionIntent {
+		return outboxEntry{}, fmt.Errorf("outbox action %q cannot become uncertain", messageID)
+	}
+	entry.State = outboxAnswered
+	entry.Action.State = durableActionUncertain
+	entry.Answer = []byte(answer)
+	entry.PersistHistory = false
+	if err := o.writeEntryLocked(entry); err != nil {
+		return outboxEntry{}, err
+	}
+	return entry, nil
+}
+
 func (o *diskOutbox) markACK(messageID, replyUUID string, status p1fws.ACKStatus) (bool, error) {
 	if replyUUID != messageUUID(messageID) || !validACKStatus(status) {
 		return false, errors.New("invalid outbox ACK binding")
@@ -3419,7 +3674,7 @@ func (s *service) processOutboxEntry(
 		ux = s.beginStreamUX(root, chatID, messageID)
 	}
 
-	if entry.State == outboxReceived {
+	if entry.State == outboxReceived && entry.Action == nil {
 		reply := disabledReplyFor(userText)
 		modelSucceeded := false
 		if s.model != nil && !sessionReady {
@@ -3446,16 +3701,64 @@ func (s *service) processOutboxEntry(
 				reply = "模型暂时不可用，请稍后再试。"
 			} else {
 				modelSucceeded = true
-				actionCtx, actionCancel := context.WithTimeout(
-					root, time.Duration(s.cfg.Hardware.ActionTimeoutMillis)*time.Millisecond)
-				reply = s.resolveModelReply(actionCtx, messageID, modelReply)
-				actionCancel()
+				action, directive, invalidReply := parseModelAction(modelReply)
+				if invalidReply != "" {
+					reply = invalidReply
+					modelSucceeded = false
+				} else if directive {
+					entry, err = s.outbox.markActionIntent(messageID, action)
+					if err != nil {
+						log.Printf("persist action intent failed: %v", err)
+						return false
+					}
+				} else {
+					reply = modelReply
+				}
 			}
 		}
-		entry, err = s.outbox.markAnswered(messageID, reply, modelSucceeded)
-		if err != nil {
-			log.Printf("persist outbox answer failed: %v", err)
-			return false
+		if entry.Action == nil {
+			entry, err = s.outbox.markAnswered(messageID, reply, modelSucceeded)
+			if err != nil {
+				log.Printf("persist outbox answer failed: %v", err)
+				return false
+			}
+		}
+	}
+
+	if entry.State == outboxReceived && entry.Action != nil {
+		if entry.Action.State == durableActionIntent {
+			if s.hwsvc == nil {
+				entry, err = s.outbox.markActionUncertain(messageID,
+					"硬件服务暂时不可用，动作结果未知；为避免重复动作，设备不会自动重试。")
+			} else {
+				actionCtx, actionCancel := context.WithTimeout(
+					root, time.Duration(s.cfg.Hardware.ActionTimeoutMillis)*time.Millisecond)
+				var result hardwareActionResult
+				result, err = s.hwsvc.DoAction(actionCtx, messageID, entry.Action.Action)
+				actionCancel()
+				if err == nil {
+					entry, err = s.outbox.markActionResult(messageID, result)
+				} else if root.Err() != nil {
+					log.Printf("hardware action canceled with durable intent: %v", err)
+					return false
+				} else {
+					log.Printf("hardware action result is uncertain: %v", err)
+					entry, err = s.outbox.markActionUncertain(messageID,
+						"硬件动作结果未知；为避免重复动作，设备不会自动重试。")
+				}
+			}
+			if err != nil {
+				log.Printf("persist hardware action transition failed: %v", err)
+				return false
+			}
+		}
+		if entry.State == outboxReceived && entry.Action.State == durableActionResult {
+			reply := renderHardwareActionResult(*entry.Action.Result)
+			entry, err = s.outbox.markAnswered(messageID, reply, true)
+			if err != nil {
+				log.Printf("persist bound hardware result failed: %v", err)
+				return false
+			}
 		}
 	}
 
@@ -3713,6 +4016,26 @@ func setupLogging(stateDir string) (func(), error) {
 	return func() { file.Close() }, nil
 }
 
+type hardwareShutdownStopper interface {
+	StopAll(context.Context) error
+}
+
+func stopHardwareForShutdown(svc *service, timeout time.Duration) error {
+	stopper, ok := svc.hwsvc.(hardwareShutdownStopper)
+	if !ok {
+		return nil
+	}
+	if timeout <= 0 || timeout > 3*time.Second {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := stopper.StopAll(ctx); err != nil {
+		return fmt.Errorf("issue stop-all before hardware-service shutdown: %w", err)
+	}
+	return nil
+}
+
 func runService(
 	parent context.Context,
 	svc *service,
@@ -3777,9 +4100,10 @@ func runService(
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		shutdownErr := svc.executor.shutdown(shutdownCtx)
 		shutdownCancel()
+		stopErr := stopHardwareForShutdown(svc, shutdownTimeout)
 		select {
 		case <-externalStop:
-			if errors.Is(err, context.Canceled) && shutdownErr == nil {
+			if errors.Is(err, context.Canceled) && shutdownErr == nil && stopErr == nil {
 				return nil
 			}
 		default:
@@ -3787,6 +4111,9 @@ func runService(
 		resultErr := fmt.Errorf("recover P1F outbox: %w", err)
 		if shutdownErr != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("session executor shutdown: %w", shutdownErr))
+		}
+		if stopErr != nil {
+			resultErr = errors.Join(resultErr, stopErr)
 		}
 		return resultErr
 	}
@@ -3804,6 +4131,7 @@ func runService(
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	shutdownErr := svc.executor.shutdown(shutdownCtx)
 	shutdownCancel()
+	stopErr := stopHardwareForShutdown(svc, shutdownTimeout)
 	var resultErr error
 	if externallyStopped {
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -3816,6 +4144,9 @@ func runService(
 	}
 	if shutdownErr != nil {
 		resultErr = errors.Join(resultErr, fmt.Errorf("session executor shutdown: %w", shutdownErr))
+	}
+	if stopErr != nil {
+		resultErr = errors.Join(resultErr, stopErr)
 	}
 	return resultErr
 }

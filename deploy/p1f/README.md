@@ -33,3 +33,7 @@ The profile disables shell execution, MCP, cron, and web search. Hardware
 requests use the versioned allowlisted semantic protocol on
 `/var/run/p1f-hwsvc.sock`; PicoClaw never receives a general `p1fctl`, shell,
 MI, I2C, GPIO, motor-register, audio-device or file-path surface.
+
+Hardware action intent and result are durable in the board-local outbox. An
+uncertain result is never automatically retried, and shutdown requests a
+bounded `stop-all` before the hardware service is terminated.
