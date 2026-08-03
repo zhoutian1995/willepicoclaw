@@ -44,6 +44,66 @@ func TestCompletionEndpoint(t *testing.T) {
 	}
 }
 
+func TestClassifyRuntimeSource(t *testing.T) {
+	source, release := classifyRuntimeSource(
+		"/run/robot/state/runtime/volatile/picoclaw/76837433-1b3cde48/picoclaw-p1f",
+		"/run/robot/state",
+	)
+	if source != "nfs-state-volatile" || release != "76837433-1b3cde48" {
+		t.Fatalf("source=%q release=%q", source, release)
+	}
+	source, release = classifyRuntimeSource("/mnt/mtd/p1f/bin/picoclaw-p1f", "/run/robot/state")
+	if source != "appfs-local" || release != "" {
+		t.Fatalf("appfs source=%q release=%q", source, release)
+	}
+}
+
+func TestRenderRuntimeEnvironment(t *testing.T) {
+	value := renderRuntimeEnvironment(runtimeEnvironmentFacts{
+		Product: "P1F", Board: "SigmaStar SSC306 camera development board",
+		DeviceID: "f41c26ea332b", OS: "linux", Architecture: "armv7",
+		KernelRelease: "4.9.84", GoVersion: "go1.25.12", UptimeSeconds: 123,
+		MemoryTotalKiB: 37088, CurrentUTC: "2026-08-03T11:30:00Z",
+		RuntimeSource: "nfs-state-volatile", ReleaseID: "test-release",
+		StateFilesystem: "nfs", ModelMode: "openai_compatible", ModelName: "test-model",
+		Interfaces: []runtimeInterfaceFact{
+			{Name: "ethsta0", State: "up"},
+			{Name: "wlan0", State: "up", Addresses: []string{"192.168.110.43"}},
+		},
+	})
+	for _, expected := range []string{
+		"P1F", "f41c26ea332b", "linux/armv7", "nfs-state-volatile", "test-release",
+		"wlan0=up", "192.168.110.43", "test-model", "模型不在板端本地运行",
+		"当前未向模型开放", "不是外部知识库内容",
+	} {
+		if !strings.Contains(value, expected) {
+			t.Fatalf("runtime environment omitted %q: %s", expected, value)
+		}
+	}
+	if len(value) > maxRuntimeContextBytes || !utf8.ValidString(value) {
+		t.Fatalf("invalid runtime context size=%d", len(value))
+	}
+}
+
+func TestModelSystemPromptIncludesRuntimeEnvironmentWithoutSecrets(t *testing.T) {
+	t.Setenv("P1F_DEVICE_ID", "f41c26ea332b")
+	t.Setenv("P1F_DEVICE_STATE_DIR", "/run/robot/state")
+	cfg := &config{}
+	cfg.Model.Mode = modelModeOpenAICompatible
+	cfg.Model.Name = "test-model"
+	cfg.Model.APIKey = secret("file-env://P1F_DEVICE_STATE_DIR/secrets/model_api_key")
+	service := &service{cfg: cfg, model: &openAIClient{systemPrompt: "base prompt"}}
+	value := service.modelSystemPrompt()
+	for _, expected := range []string{"base prompt", "板端实时运行环境", "f41c26ea332b", "test-model"} {
+		if !strings.Contains(value, expected) {
+			t.Fatalf("system prompt omitted %q", expected)
+		}
+	}
+	if strings.Contains(value, "model_api_key") || strings.Contains(value, "file-env://") {
+		t.Fatalf("system prompt exposed a secret reference: %s", value)
+	}
+}
+
 func TestSessionStoreKeepsEightRounds(t *testing.T) {
 	store := newSessionStore(8)
 	for i := 0; i < 10; i++ {
@@ -1167,7 +1227,7 @@ func TestDiskOutboxPersistsAtomicallyAndRejectsChangedDuplicate(t *testing.T) {
 }
 
 func TestDiskOutboxEnforcesItemAndByteLimits(t *testing.T) {
-	if maxOutboxEntries != 256 || maxOutboxBytes != 2*1024*1024 || maxOutboxEntryBytes != 64*1024 {
+	if maxOutboxEntries != 16 || maxOutboxBytes != 192*1024 || maxOutboxEntryBytes != 64*1024 {
 		t.Fatalf("production limits changed: entries=%d bytes=%d entry=%d",
 			maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes)
 	}

@@ -23,7 +23,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,7 +36,7 @@ import (
 	"github.com/sipeed/picoclaw/internal/p1fws"
 )
 
-const version = "p1f-minimal-2"
+const version = "p1f-minimal-3"
 
 const (
 	modelModeOpenAICompatible = "openai_compatible"
@@ -54,6 +56,7 @@ const (
 	maxCustomHeaders          = 32
 	maxCustomHeaderSpecBytes  = 32 * 1024
 	maxCustomHeaderValueBytes = 64 * 1024
+	maxRuntimeContextBytes    = 4 * 1024
 )
 
 func (s secret) load() (string, error) {
@@ -832,8 +835,8 @@ const (
 	maxFinalTextBytes          = 16 * 1024
 	outboxVersion              = 1
 	outboxDirectoryName        = "picoclaw-p1f-outbox"
-	maxOutboxEntries           = 256
-	maxOutboxBytes             = 2 * 1024 * 1024
+	maxOutboxEntries           = 16
+	maxOutboxBytes             = 192 * 1024
 	maxOutboxEntryBytes        = 64 * 1024
 	maxOutboxIDBytes           = 512
 	deliveredTombstoneTTL      = 24 * time.Hour
@@ -1319,11 +1322,260 @@ func disabledReplyFor(userText string) string {
 	return disabledModelReply
 }
 
+type runtimeInterfaceFact struct {
+	Name      string
+	State     string
+	Addresses []string
+}
+
+type runtimeEnvironmentFacts struct {
+	Product         string
+	Board           string
+	DeviceID        string
+	OS              string
+	Architecture    string
+	KernelRelease   string
+	GoVersion       string
+	UptimeSeconds   int64
+	MemoryTotalKiB  int64
+	CurrentUTC      string
+	RuntimeSource   string
+	ReleaseID       string
+	StateFilesystem string
+	ModelMode       string
+	ModelName       string
+	Interfaces      []runtimeInterfaceFact
+}
+
+func readRuntimeText(path string, limit int64) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit || !utf8.Valid(data) {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func validRuntimeDeviceID(value string) bool {
+	if len(value) != 12 || value != strings.ToLower(value) {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func runtimeDeviceID(interfaces []net.Interface) string {
+	if value := strings.TrimSpace(os.Getenv("P1F_DEVICE_ID")); validRuntimeDeviceID(value) {
+		return value
+	}
+	for _, preferred := range []string{"wlan0", "ethsta0"} {
+		for _, iface := range interfaces {
+			if iface.Name != preferred {
+				continue
+			}
+			value := strings.ToLower(strings.ReplaceAll(iface.HardwareAddr.String(), ":", ""))
+			if validRuntimeDeviceID(value) {
+				return value
+			}
+		}
+	}
+	return "unknown"
+}
+
+func runtimeUptimeSeconds() int64 {
+	fields := strings.Fields(readRuntimeText("/proc/uptime", 256))
+	if len(fields) == 0 {
+		return 0
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || value < 0 {
+		return 0
+	}
+	return int64(value)
+}
+
+func runtimeMemoryTotalKiB() int64 {
+	for _, line := range strings.Split(readRuntimeText("/proc/meminfo", 64*1024), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "MemTotal:" {
+			continue
+		}
+		value, err := strconv.ParseInt(fields[1], 10, 64)
+		if err == nil && value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func safeRuntimeReleaseID(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, char := range value {
+		if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
+			(char >= '0' && char <= '9') || char == '.' || char == '_' || char == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func classifyRuntimeSource(executable, stateDir string) (string, string) {
+	executable = filepath.Clean(executable)
+	stateDir = filepath.Clean(stateDir)
+	if executable != "." && stateDir != "." {
+		root := filepath.Join(stateDir, "runtime", "volatile", "picoclaw")
+		if relative, err := filepath.Rel(root, executable); err == nil && relative != "." &&
+			!strings.HasPrefix(relative, ".."+string(filepath.Separator)) && relative != ".." {
+			parts := strings.Split(relative, string(filepath.Separator))
+			if len(parts) >= 2 && safeRuntimeReleaseID(parts[0]) {
+				return "nfs-state-volatile", parts[0]
+			}
+		}
+	}
+	appfsRoot := filepath.Clean("/mnt/mtd/p1f") + string(filepath.Separator)
+	if strings.HasPrefix(executable, appfsRoot) {
+		return "appfs-local", ""
+	}
+	return "other", ""
+}
+
+func runtimeStateFilesystem(stateDir string) string {
+	stateDir = filepath.Clean(stateDir)
+	if stateDir == "." {
+		return "unknown"
+	}
+	for _, line := range strings.Split(readRuntimeText("/proc/mounts", 64*1024), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && filepath.Clean(fields[1]) == stateDir {
+			return fields[2]
+		}
+	}
+	return "local-or-unidentified"
+}
+
+func runtimeNetworkFacts(interfaces []net.Interface) []runtimeInterfaceFact {
+	byName := make(map[string]net.Interface, len(interfaces))
+	for _, iface := range interfaces {
+		byName[iface.Name] = iface
+	}
+	facts := make([]runtimeInterfaceFact, 0, 2)
+	for _, name := range []string{"ethsta0", "wlan0"} {
+		iface, found := byName[name]
+		if !found {
+			facts = append(facts, runtimeInterfaceFact{Name: name, State: "absent"})
+			continue
+		}
+		fact := runtimeInterfaceFact{Name: name, State: "down"}
+		if iface.Flags&net.FlagUp != 0 {
+			fact.State = "up"
+		}
+		addresses, err := iface.Addrs()
+		if err == nil {
+			for _, address := range addresses {
+				value := address.String()
+				if host, _, splitErr := net.ParseCIDR(value); splitErr == nil {
+					value = host.String()
+				}
+				ip := net.ParseIP(value)
+				if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+					continue
+				}
+				fact.Addresses = append(fact.Addresses, ip.String())
+				if len(fact.Addresses) >= 4 {
+					break
+				}
+			}
+		}
+		sort.Strings(fact.Addresses)
+		facts = append(facts, fact)
+	}
+	return facts
+}
+
+func collectRuntimeEnvironment(cfg *config) runtimeEnvironmentFacts {
+	interfaces, _ := net.Interfaces()
+	executable, _ := os.Executable()
+	stateDir := os.Getenv("P1F_DEVICE_STATE_DIR")
+	source, releaseID := classifyRuntimeSource(executable, stateDir)
+	architecture := runtime.GOARCH
+	if architecture == "arm" {
+		architecture = "armv7"
+	}
+	facts := runtimeEnvironmentFacts{
+		Product: "P1F", Board: "SigmaStar SSC306 camera development board",
+		DeviceID: runtimeDeviceID(interfaces), OS: runtime.GOOS, Architecture: architecture,
+		KernelRelease: readRuntimeText("/proc/sys/kernel/osrelease", 256),
+		GoVersion:     runtime.Version(), UptimeSeconds: runtimeUptimeSeconds(),
+		MemoryTotalKiB: runtimeMemoryTotalKiB(), CurrentUTC: time.Now().UTC().Format(time.RFC3339),
+		RuntimeSource: source, ReleaseID: releaseID,
+		StateFilesystem: runtimeStateFilesystem(stateDir), Interfaces: runtimeNetworkFacts(interfaces),
+	}
+	if cfg != nil {
+		facts.ModelMode = cfg.Model.Mode
+		facts.ModelName = cfg.Model.Name
+	}
+	return facts
+}
+
+func truncateRuntimeContext(value string) string {
+	if len(value) <= maxRuntimeContextBytes {
+		return value
+	}
+	end := maxRuntimeContextBytes
+	for end > 0 && !utf8.ValidString(value[:end]) {
+		end--
+	}
+	return strings.TrimSpace(value[:end])
+}
+
+func renderRuntimeEnvironment(facts runtimeEnvironmentFacts) string {
+	var builder strings.Builder
+	builder.WriteString("板端实时运行环境（由 PicoClaw 本地采集，回答自身环境问题时以此为准）：\n")
+	fmt.Fprintf(&builder, "- 产品与板卡：%s，%s；设备 ID：%s。\n",
+		facts.Product, facts.Board, facts.DeviceID)
+	fmt.Fprintf(&builder, "- PicoClaw 进程位置：P1F 开发板本机；系统：%s/%s；内核：%s；Go：%s。\n",
+		facts.OS, facts.Architecture, facts.KernelRelease, facts.GoVersion)
+	fmt.Fprintf(&builder, "- 运行来源：%s", facts.RuntimeSource)
+	if facts.ReleaseID != "" {
+		fmt.Fprintf(&builder, "；版本：%s", facts.ReleaseID)
+	}
+	fmt.Fprintf(&builder, "；设备 state 文件系统：%s。\n", facts.StateFilesystem)
+	if facts.MemoryTotalKiB > 0 {
+		fmt.Fprintf(&builder, "- 物理内存：%d KiB；本次开机运行：%d 秒；当前 UTC：%s。\n",
+			facts.MemoryTotalKiB, facts.UptimeSeconds, facts.CurrentUTC)
+	}
+	for _, iface := range facts.Interfaces {
+		addresses := "no-ip"
+		if len(iface.Addresses) > 0 {
+			addresses = strings.Join(iface.Addresses, ",")
+		}
+		fmt.Fprintf(&builder, "- 网络接口：%s=%s，地址=%s。\n", iface.Name, iface.State, addresses)
+	}
+	fmt.Fprintf(&builder, "- AI 推理：通过网络调用远程 OpenAI-compatible 模型 %s（mode=%s）；模型不在板端本地运行。\n",
+		facts.ModelName, facts.ModelMode)
+	builder.WriteString("- 当前聊天运行时已启用：飞书长连接、消息去重、持久 outbox、SSE 流式更新同一张卡片。\n")
+	builder.WriteString("- 当前未向模型开放：摄像头画面、电机、麦克风和扬声器控制；不得声称已经读取或控制这些硬件。\n")
+	builder.WriteString("这不是外部知识库内容，而是当前设备进程的实时运行事实。")
+	return truncateRuntimeContext(builder.String())
+}
+
 func (s *service) modelSystemPrompt() string {
 	if s.model == nil {
 		return ""
 	}
-	return s.model.systemPrompt
+	runtimePrompt := renderRuntimeEnvironment(collectRuntimeEnvironment(s.cfg))
+	base := strings.TrimSpace(s.model.systemPrompt)
+	if base == "" {
+		return runtimePrompt
+	}
+	return base + "\n\n" + runtimePrompt
 }
 
 func messageText(raw string) string {
