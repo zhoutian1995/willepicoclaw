@@ -4261,11 +4261,19 @@ func runService(
 }
 
 func main() {
+	registerHardwareProbeFlags()
 	configPath := flag.String("config", "/run/robot/state/config.json", "configuration file")
 	showVersion := flag.Bool("version", false, "print version")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
+		return
+	}
+	probeHandled, err := runHardwareProbeIfRequested(os.Stdout)
+	if probeHandled {
+		if err != nil {
+			log.Fatalf("hardware probe: %v", err)
+		}
 		return
 	}
 	cfg, err := loadConfig(*configPath)
