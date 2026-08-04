@@ -2791,20 +2791,28 @@ func outboxEntryCharge(entry outboxEntry, size, maxEntryBytes int64) (int64, err
 	worstAnswered.Answer = make([]byte, maxFinalTextBytes)
 	worstAnswered.PersistHistory = true
 	if worstAnswered.Action != nil {
+		worstResult := &hardwareActionResult{
+			OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
+			RequestID: worstAnswered.Action.RequestID, Action: worstAnswered.Action.Action,
+			Status: "completed", Reason: "ok", Generation: ^uint(0),
+		}
+		if worstAnswered.Action.Action == "device-status" {
+			worstResult.DeviceStatus = worstCaseDeviceStatusSummary()
+		} else {
+			worstResult.CameraState = strings.Repeat("x", 64)
+			worstResult.CameraReady = true
+			worstResult.CameraConfigured = true
+			worstResult.Frames = ^uint(0)
+			worstResult.Width = ^uint(0)
+			worstResult.Height = ^uint(0)
+			worstResult.AverageIntervalUS = ^uint64(0)
+			worstResult.LumaMean = ^uint64(0)
+			worstResult.LumaDeltaMeanX1000 = ^uint64(0)
+		}
 		worstAnswered.Action = &durableAction{
 			State: durableActionResult, RequestID: worstAnswered.Action.RequestID,
 			Action: worstAnswered.Action.Action,
-			Result: &hardwareActionResult{
-				OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
-				RequestID: worstAnswered.Action.RequestID, Action: worstAnswered.Action.Action,
-				Status: "completed", Reason: "ok", Generation: ^uint(0),
-				CameraState: strings.Repeat("x", 64), CameraReady: true, CameraConfigured: true,
-				Frames: ^uint(0), Width: ^uint(0), Height: ^uint(0),
-				AverageIntervalUS: ^uint64(0), LumaMean: ^uint64(0), LumaDeltaMeanX1000: ^uint64(0),
-			},
-		}
-		if worstAnswered.Action.Action == "device-status" {
-			worstAnswered.Action.Result.DeviceStatus = worstCaseDeviceStatusSummary()
+			Result: worstResult,
 		}
 	}
 	data, err := marshalOutboxEntry(worstAnswered, maxEntryBytes)

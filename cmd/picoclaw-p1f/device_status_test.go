@@ -6,11 +6,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -169,6 +172,159 @@ func TestDeviceStatusPreservesMalformedComponentAsUnavailable(t *testing.T) {
 		!strings.Contains(rendered, "网络：Wi-Fi") ||
 		!strings.Contains(rendered, "电机：身份尚未进入已配置状态") {
 		t.Fatalf("partial rendering=%q", rendered)
+	}
+}
+
+func TestDeviceStatusUnavailableSocketReturnsBoundedFailClosedSummary(t *testing.T) {
+	client := newUnixHardwareActionClient(
+		filepath.Join(t.TempDir(), "missing-hwsvc.sock"), 250*time.Millisecond,
+	)
+	started := time.Now()
+	result, err := client.DoAction(context.Background(), "missing-status", "device-status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("unavailable socket took %s", elapsed)
+	}
+	if result.DeviceStatus == nil {
+		t.Fatal("device status is missing")
+	}
+	summary := result.DeviceStatus
+	if summary.Network.Available || summary.Camera.Available || summary.Motor.Available ||
+		summary.Audio.Available || summary.Network.Failure != statusFailureUnavailable ||
+		summary.Camera.Failure != statusFailureUnavailable ||
+		summary.Motor.Failure != statusFailureUnavailable ||
+		summary.Audio.Failure != statusFailureUnavailable {
+		t.Fatalf("unavailable summary=%+v", summary)
+	}
+	if err := validHardwareActionResult(
+		result, hardwareActionRequestID("missing-status"), "device-status",
+	); err != nil {
+		t.Fatalf("durable unavailable summary rejected: %v", err)
+	}
+}
+
+func TestDeviceStatusSlowComponentDoesNotStarveLaterComponents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hwsvc.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverResult := make(chan deviceStatusServerResult, 1)
+	go func() {
+		commands := make([]string, 0, len(deviceStatusCommands))
+		for index := range deviceStatusCommands {
+			connection, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				serverResult <- deviceStatusServerResult{commands: commands, err: acceptErr}
+				return
+			}
+			line, readErr := bufio.NewReader(connection).ReadString('\n')
+			if readErr != nil {
+				connection.Close()
+				serverResult <- deviceStatusServerResult{commands: commands, err: readErr}
+				return
+			}
+			command := strings.TrimSuffix(line, "\n")
+			commands = append(commands, command)
+			if index == 0 {
+				time.Sleep(240 * time.Millisecond)
+				connection.Close()
+				continue
+			}
+			response, ok := validDeviceStatusResponses[command]
+			if !ok {
+				connection.Close()
+				serverResult <- deviceStatusServerResult{
+					commands: commands, err: fmt.Errorf("unexpected command %q", command),
+				}
+				return
+			}
+			_, writeErr := io.WriteString(connection, response+"\n")
+			connection.Close()
+			if writeErr != nil {
+				serverResult <- deviceStatusServerResult{commands: commands, err: writeErr}
+				return
+			}
+		}
+		serverResult <- deviceStatusServerResult{commands: commands}
+	}()
+
+	client := newUnixHardwareActionClient(path, 800*time.Millisecond)
+	result, err := client.DoAction(context.Background(), "slow-status", "device-status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := <-serverResult
+	if server.err != nil {
+		t.Fatal(server.err)
+	}
+	expected := []string{"network.status", "vision.status", "motor.status", "audio.status"}
+	if fmt.Sprint(server.commands) != fmt.Sprint(expected) {
+		t.Fatalf("commands=%q want=%q", server.commands, expected)
+	}
+	if result.DeviceStatus == nil || result.DeviceStatus.Network.Available ||
+		result.DeviceStatus.Network.Failure != statusFailureUnavailable ||
+		!result.DeviceStatus.Camera.Available || !result.DeviceStatus.Motor.Available ||
+		!result.DeviceStatus.Audio.Available {
+		t.Fatalf("partial timeout summary=%+v", result.DeviceStatus)
+	}
+}
+
+func TestRecoverDurableDeviceStatusResultDoesNotReadHardwareAgain(t *testing.T) {
+	stateDir := t.TempDir()
+	outbox, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("durable-device-status-result", "status")
+	if _, _, err := outbox.persistReceived(message); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := outbox.markActionIntent(message.messageID, "device-status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := hardwareActionResult{
+		OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
+		RequestID: entry.Action.RequestID, Action: "device-status",
+		Status: "completed", Reason: "ok", DeviceStatus: worstCaseDeviceStatusSummary(),
+	}
+	if _, err := outbox.markActionResult(message.messageID, result); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelCalls atomic.Int32
+	modelTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		modelCalls.Add(1)
+		return nil, errors.New("model must not run for a durable device-status result")
+	})
+	var sendCalls atomic.Int32
+	feishuTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sendCalls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
+			Body: io.NopCloser(strings.NewReader(`{"code":0}`)),
+		}, nil
+	})
+	svc := newOutboxTestService(t, reopened, modelTransport, feishuTransport)
+	fake := &fakeHardwareActionClient{err: errors.New("hardware must not be read again")}
+	svc.hwsvc = fake
+	if err := svc.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, svc)
+	if modelCalls.Load() != 0 || fake.calls != 0 || sendCalls.Load() != 1 {
+		t.Fatalf("model calls=%d hardware calls=%d send calls=%d",
+			modelCalls.Load(), fake.calls, sendCalls.Load())
+	}
+	if count, size := reopened.stats(); count != 0 || size != 0 {
+		t.Fatalf("recovered status left outbox count=%d bytes=%d", count, size)
 	}
 }
 

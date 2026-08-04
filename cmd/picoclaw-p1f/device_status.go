@@ -584,6 +584,29 @@ func (c *unixHardwareActionClient) readStatusCommand(
 	return data, nil
 }
 
+func (c *unixHardwareActionClient) readStatusCommandWithBudget(
+	ctx context.Context, command string, commandsRemaining int,
+) ([]byte, error) {
+	if commandsRemaining <= 0 {
+		return nil, errors.New("hardware status command budget is invalid")
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return c.readStatusCommand(ctx, command)
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	budget := remaining / time.Duration(commandsRemaining)
+	if budget <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	return c.readStatusCommand(commandCtx, command)
+}
+
 func unavailableReason(readErr, decodeErr error) string {
 	if readErr != nil {
 		return statusFailureUnavailable
@@ -608,7 +631,9 @@ func (c *unixHardwareActionClient) DeviceStatus(
 	defer cancel()
 	summary := deviceStatusSummary{Version: deviceStatusVersion}
 
-	data, readErr := c.readStatusCommand(statusCtx, "network.status")
+	data, readErr := c.readStatusCommandWithBudget(
+		statusCtx, "network.status", len(deviceStatusCommands),
+	)
 	if err := statusCtx.Err(); err != nil {
 		return deviceStatusSummary{}, err
 	}
@@ -619,7 +644,9 @@ func (c *unixHardwareActionClient) DeviceStatus(
 		summary.Network = network
 	}
 
-	data, readErr = c.readStatusCommand(statusCtx, "vision.status")
+	data, readErr = c.readStatusCommandWithBudget(
+		statusCtx, "vision.status", len(deviceStatusCommands)-1,
+	)
 	if err := statusCtx.Err(); err != nil {
 		return deviceStatusSummary{}, err
 	}
@@ -630,7 +657,9 @@ func (c *unixHardwareActionClient) DeviceStatus(
 		summary.Camera = camera
 	}
 
-	data, readErr = c.readStatusCommand(statusCtx, "motor.status")
+	data, readErr = c.readStatusCommandWithBudget(
+		statusCtx, "motor.status", len(deviceStatusCommands)-2,
+	)
 	if err := statusCtx.Err(); err != nil {
 		return deviceStatusSummary{}, err
 	}
@@ -641,7 +670,9 @@ func (c *unixHardwareActionClient) DeviceStatus(
 		summary.Motor = motor
 	}
 
-	data, readErr = c.readStatusCommand(statusCtx, "audio.status")
+	data, readErr = c.readStatusCommandWithBudget(
+		statusCtx, "audio.status", len(deviceStatusCommands)-3,
+	)
 	if err := statusCtx.Err(); err != nil {
 		return deviceStatusSummary{}, err
 	}
