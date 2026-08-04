@@ -30,6 +30,15 @@ hwsvc generation, and displays only the bound hwsvc result. Normal text answers
 retain the existing SSE streaming behavior. The model cannot provide MI, I2C,
 GPIO, motor, audio or file-system parameters.
 
+`device-status` is the only whole-device observation action. It does not send
+an `action.v1` request. PicoClaw opens the configured Unix socket separately for
+the exact literal commands `network.status`, `vision.status`, `motor.status`
+and `audio.status`, rejects duplicate keys and inconsistent protocol state,
+then renders a deterministic summary. A malformed or unavailable component is
+reported as unavailable; identity-unknown motors, unverified direction mapping
+and unconfigured audio are never upgraded to ready. The model and user cannot
+select another status command or attach arguments.
+
 The durable outbox also records the companion transition for hardware work:
 `interpreting -> action intent -> bound action result -> responding`. The
 intent is fsynced before the Unix-socket request and the bound hwsvc result is

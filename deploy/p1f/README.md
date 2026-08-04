@@ -34,6 +34,12 @@ requests use the versioned allowlisted semantic protocol on
 `/var/run/p1f-hwsvc.sock`; PicoClaw never receives a general `p1fctl`, shell,
 MI, I2C, GPIO, motor-register, audio-device or file-path surface.
 
+The `device-status` semantic action is read-only and separately constrained to
+four literal Unix-socket requests: `network.status`, `vision.status`,
+`motor.status`, and `audio.status`. PicoClaw validates their identities and
+cross-field state before presenting a summary; no model or user-provided
+command, path, device parameter, or readiness override enters that exchange.
+
 Hardware action intent and result are durable in the board-local outbox. An
 uncertain result is never automatically retried, and shutdown requests a
 bounded `stop-all` before the hardware service is terminated.

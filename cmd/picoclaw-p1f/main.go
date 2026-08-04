@@ -1332,7 +1332,7 @@ func (c *openAIClient) completeWithProgress(
 
 func allowedSemanticAction(action string) bool {
 	switch action {
-	case "camera-status", "camera-inspect-bounded",
+	case "device-status", "camera-status", "camera-inspect-bounded",
 		"look-left-small", "look-right-small", "look-up-small", "look-down-small",
 		"center", "nod", "shake-head", "play-cue", "stop-all":
 		return true
@@ -1364,23 +1364,24 @@ func suppressActionDirectiveProgress(value string) bool {
 }
 
 type hardwareActionResult struct {
-	OK                    bool   `json:"ok"`
-	Service               string `json:"service"`
-	ActionProtocolVersion int    `json:"action_protocol_version"`
-	RequestID             string `json:"request_id"`
-	Action                string `json:"action"`
-	Status                string `json:"status"`
-	Reason                string `json:"reason"`
-	Generation            uint   `json:"generation"`
-	CameraState           string `json:"camera_state"`
-	CameraReady           bool   `json:"camera_ready"`
-	CameraConfigured      bool   `json:"camera_configured"`
-	Frames                uint   `json:"frames"`
-	Width                 uint   `json:"width"`
-	Height                uint   `json:"height"`
-	AverageIntervalUS     uint64 `json:"average_interval_us"`
-	LumaMean              uint64 `json:"luma_mean"`
-	LumaDeltaMeanX1000    uint64 `json:"luma_delta_mean_x1000"`
+	OK                    bool                 `json:"ok"`
+	Service               string               `json:"service"`
+	ActionProtocolVersion int                  `json:"action_protocol_version"`
+	RequestID             string               `json:"request_id"`
+	Action                string               `json:"action"`
+	Status                string               `json:"status"`
+	Reason                string               `json:"reason"`
+	Generation            uint                 `json:"generation"`
+	CameraState           string               `json:"camera_state"`
+	CameraReady           bool                 `json:"camera_ready"`
+	CameraConfigured      bool                 `json:"camera_configured"`
+	Frames                uint                 `json:"frames"`
+	Width                 uint                 `json:"width"`
+	Height                uint                 `json:"height"`
+	AverageIntervalUS     uint64               `json:"average_interval_us"`
+	LumaMean              uint64               `json:"luma_mean"`
+	LumaDeltaMeanX1000    uint64               `json:"luma_delta_mean_x1000"`
+	DeviceStatus          *deviceStatusSummary `json:"device_status,omitempty"`
 }
 
 type durableActionState string
@@ -1434,12 +1435,26 @@ func validHardwareActionResult(result hardwareActionResult, requestID, action st
 		if !result.OK || result.Reason != "ok" {
 			return errors.New("hardware service completed result is inconsistent")
 		}
+		if action == "device-status" {
+			if result.DeviceStatus == nil {
+				return errors.New("device status result is missing")
+			}
+			if deviceStatusResultHasLegacyPayload(result) {
+				return errors.New("device status result contains unrelated action payload")
+			}
+			if err := validateDeviceStatusSummary(*result.DeviceStatus); err != nil {
+				return fmt.Errorf("device status result is invalid: %w", err)
+			}
+		} else if result.DeviceStatus != nil {
+			return errors.New("non-status hardware result contains device status")
+		}
 	case "accepted":
-		if !result.OK || result.Action != "stop-all" || result.Reason != "cancellation-requested" {
+		if !result.OK || result.Action != "stop-all" || result.Reason != "cancellation-requested" ||
+			result.DeviceStatus != nil {
 			return errors.New("hardware service accepted result is inconsistent")
 		}
 	case "rejected", "failed":
-		if result.OK {
+		if result.OK || result.DeviceStatus != nil {
 			return errors.New("hardware service failure result is inconsistent")
 		}
 	default:
@@ -1519,6 +1534,24 @@ func (c *unixHardwareActionClient) DoAction(
 		return hardwareActionResult{}, errors.New("hardware action is not allowlisted")
 	}
 	requestID := hardwareActionRequestID(messageID)
+	if action == "device-status" {
+		summary, err := c.DeviceStatus(ctx)
+		if err != nil {
+			return hardwareActionResult{}, err
+		}
+		c.generationMu.Lock()
+		generation := c.generation
+		c.generationMu.Unlock()
+		result := hardwareActionResult{
+			OK: true, Service: "p1f-hwsvc", ActionProtocolVersion: actionProtocolVersion,
+			RequestID: requestID, Action: action, Status: "completed", Reason: "ok",
+			Generation: generation, DeviceStatus: &summary,
+		}
+		if err := validHardwareActionResult(result, requestID, action); err != nil {
+			return hardwareActionResult{}, err
+		}
+		return result, nil
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		c.generationMu.Lock()
 		generation := c.generation
@@ -1588,6 +1621,11 @@ func renderHardwareActionResult(result hardwareActionResult) string {
 	}
 	if result.Status == "completed" {
 		switch result.Action {
+		case "device-status":
+			if result.DeviceStatus == nil {
+				return "整机状态结果缺失，设备没有把未知状态解释为正常。"
+			}
+			return renderDeviceStatusSummary(*result.DeviceStatus)
 		case "camera-status":
 			if !result.CameraConfigured {
 				return "摄像头服务尚未配置，设备其他功能仍可使用。"
@@ -1905,7 +1943,8 @@ func semanticActionSystemPrompt() string {
 	return `你运行在 P1F 桌宠的板端 PicoClaw 进程中。普通对话直接正常回答。
 当且仅当用户明确希望设备执行硬件相关动作时，只能输出一条严格指令，不能附加解释、Markdown 或其他文字：
 P1F_ACTION:<action>
-允许的 action 只有：camera-status、camera-inspect-bounded、look-left-small、look-right-small、look-up-small、look-down-small、center、nod、shake-head、play-cue、stop-all。
+允许的 action 只有：device-status、camera-status、camera-inspect-bounded、look-left-small、look-right-small、look-up-small、look-down-small、center、nod、shake-head、play-cue、stop-all。
+当用户询问设备整体、网络、摄像头、电机和音频是否正常时，选择 device-status；该动作只读取四项固定状态，不执行运动、采集、播放或文件操作。
 你只能选择语义动作，不能生成或猜测 MI 参数、I2C 地址、GPIO、电机步数、速度寄存器、音频设备号或文件路径。动作是否执行以及真实结果由 p1f-hwsvc 决定；不要提前声称动作成功。`
 }
 
@@ -2763,6 +2802,9 @@ func outboxEntryCharge(entry outboxEntry, size, maxEntryBytes int64) (int64, err
 				Frames: ^uint(0), Width: ^uint(0), Height: ^uint(0),
 				AverageIntervalUS: ^uint64(0), LumaMean: ^uint64(0), LumaDeltaMeanX1000: ^uint64(0),
 			},
+		}
+		if worstAnswered.Action.Action == "device-status" {
+			worstAnswered.Action.Result.DeviceStatus = worstCaseDeviceStatusSummary()
 		}
 	}
 	data, err := marshalOutboxEntry(worstAnswered, maxEntryBytes)
