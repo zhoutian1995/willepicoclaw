@@ -17,7 +17,7 @@ import (
 
 const (
 	companionBehaviorProtocolVersion = 1
-	companionBehaviorSnapshotVersion = 1
+	companionBehaviorSnapshotVersion = 2
 	companionBehaviorDirectory       = "picoclaw-p1f-behavior"
 	companionBehaviorStateFile       = "state.json"
 	maxCompanionBehaviorStateBytes   = 4096
@@ -80,26 +80,31 @@ type behaviorDecision struct {
 }
 
 type companionBehaviorSnapshot struct {
-	Version                int              `json:"version"`
-	DeviceID               string           `json:"device_id"`
-	HardwareGeneration     uint64           `json:"hardware_generation"`
-	LastEventID            uint64           `json:"last_event_id"`
-	LastMonotonicMillis    uint64           `json:"last_monotonic_millis"`
-	HardwareReady          bool             `json:"hardware_ready"`
-	NetworkOnline          bool             `json:"network_online"`
-	Privacy                bool             `json:"privacy"`
-	Sleeping               bool             `json:"sleeping"`
-	Muted                  bool             `json:"muted"`
-	Faulted                bool             `json:"faulted"`
-	Stopping               bool             `json:"stopping"`
-	OwnerPresent           bool             `json:"owner_present"`
-	PersonIdentity         behaviorIdentity `json:"person_identity"`
-	ArrivalCycle           uint64           `json:"arrival_cycle"`
-	HandledArrivalCycle    uint64           `json:"handled_arrival_cycle"`
-	GreetingPending        bool             `json:"greeting_pending"`
-	GreetingInProgress     bool             `json:"greeting_in_progress"`
-	ActiveState            behaviorState    `json:"active_state"`
-	CooldownUntilUnixMilli int64            `json:"cooldown_until_unix_milli"`
+	Version                 int              `json:"version"`
+	DeviceID                string           `json:"device_id"`
+	HardwareGeneration      uint64           `json:"hardware_generation"`
+	LastEventID             uint64           `json:"last_event_id"`
+	LastMonotonicMillis     uint64           `json:"last_monotonic_millis"`
+	HardwareReady           bool             `json:"hardware_ready"`
+	NetworkOnline           bool             `json:"network_online"`
+	Privacy                 bool             `json:"privacy"`
+	Sleeping                bool             `json:"sleeping"`
+	Muted                   bool             `json:"muted"`
+	Faulted                 bool             `json:"faulted"`
+	Stopping                bool             `json:"stopping"`
+	OwnerPresent            bool             `json:"owner_present"`
+	PersonIdentity          behaviorIdentity `json:"person_identity"`
+	ArrivalCycle            uint64           `json:"arrival_cycle"`
+	HandledArrivalCycle     uint64           `json:"handled_arrival_cycle"`
+	GreetingPending         bool             `json:"greeting_pending"`
+	GreetingInProgress      bool             `json:"greeting_in_progress"`
+	ActiveState             behaviorState    `json:"active_state"`
+	CooldownUntilUnixMilli  int64            `json:"cooldown_until_unix_milli"`
+	LastVisionGeneration    uint64           `json:"last_vision_generation"`
+	LastVisionEventSequence uint64           `json:"last_vision_event_sequence"`
+	LastVisionFrameID       uint64           `json:"last_vision_frame_id"`
+	LastVisionPTSUS         uint64           `json:"last_vision_pts_us"`
+	LastVisionDigest        string           `json:"last_vision_digest"`
 }
 
 type companionBehaviorMachine struct {
@@ -137,6 +142,19 @@ func validBehaviorIdentity(identity behaviorIdentity) bool {
 	default:
 		return false
 	}
+}
+
+func validVisionDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, character := range value {
+		if (character < '0' || character > '9') &&
+			(character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func newCompanionBehaviorMachine(
@@ -194,6 +212,16 @@ func validateCompanionBehaviorSnapshot(snapshot companionBehaviorSnapshot) error
 	}
 	if snapshot.OwnerPresent != (snapshot.PersonIdentity == behaviorIdentityOwner) {
 		return errors.New("behavior snapshot owner presence and identity disagree")
+	}
+	if snapshot.LastVisionGeneration == 0 {
+		if snapshot.LastVisionEventSequence != 0 || snapshot.LastVisionFrameID != 0 ||
+			snapshot.LastVisionPTSUS != 0 || snapshot.LastVisionDigest != "" {
+			return errors.New("behavior snapshot has vision metadata without a generation")
+		}
+	} else if snapshot.LastVisionFrameID != 16 || snapshot.LastVisionPTSUS == 0 ||
+		snapshot.LastVisionEventSequence > snapshot.LastVisionFrameID ||
+		!validVisionDigest(snapshot.LastVisionDigest) {
+		return errors.New("behavior snapshot vision metadata is inconsistent")
 	}
 	if snapshot.HandledArrivalCycle > snapshot.ArrivalCycle {
 		return errors.New("behavior snapshot handled cycle exceeds arrival cycle")
@@ -300,6 +328,11 @@ func (m *companionBehaviorMachine) ApplyHardwareEvent(
 		if newGeneration {
 			m.snapshot.OwnerPresent = false
 			m.snapshot.PersonIdentity = behaviorIdentityNone
+			m.snapshot.LastVisionGeneration = 0
+			m.snapshot.LastVisionEventSequence = 0
+			m.snapshot.LastVisionFrameID = 0
+			m.snapshot.LastVisionPTSUS = 0
+			m.snapshot.LastVisionDigest = ""
 			m.snapshot.GreetingPending = false
 			m.snapshot.GreetingInProgress = false
 			m.snapshot.ActiveState = behaviorIdle

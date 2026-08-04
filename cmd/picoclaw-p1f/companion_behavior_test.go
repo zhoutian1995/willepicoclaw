@@ -219,12 +219,16 @@ func validVisionStatus() companionVisionStatus {
 	return companionVisionStatus{
 		OK: true, Service: "p1f-hwsvc", ProtocolVersion: actionProtocolVersion,
 		Configured: true, Ready: false, State: "cold", Generation: 3,
-		Width: 640, Height: 352, PersonProbe: true, PersonCold: true,
-		PersonFrames: 16, PersonState: "present", PersonCount: 1,
-		PersonConfidenceMilli: 875, PersonTargetXMilli: 500,
-		PersonTargetYMilli: 500, PersonTargetWidthMilli: 250,
-		PersonTargetHeightMilli: 700, PersonTargetValid: true,
-		PersonTrackingAllowed: true,
+		Width: 640, Height: 352, ProbeLastPTS: 2_000_000,
+		PersonProbe: true, PersonCold: true, PersonFrames: 16,
+		PersonDetections: 1, PersonStatusVersion: 1, PersonEventSequence: 2,
+		PersonFrameID: 16, PersonPTSUS: 2_000_000,
+		PersonState: "present", PersonDirection: "center", PersonCount: 1,
+		PersonConfidenceMilli: 875, PersonTargetXMilli: 400,
+		PersonTargetYMilli: 100, PersonTargetWidthMilli: 250,
+		PersonTargetHeightMilli: 700, PersonTrackID: 42,
+		PersonTargetValid: true, PersonTrackingAllowed: true,
+		PersonShouldEmit: false,
 	}
 }
 
@@ -246,8 +250,12 @@ func TestCompanionVisionStatusMapsPersonToVisitorOnly(t *testing.T) {
 			value.PersonCold = false
 		},
 		"frames":    func(value *companionVisionStatus) { value.PersonFrames = 15 },
+		"frame-id":  func(value *companionVisionStatus) { value.PersonFrameID = 15 },
+		"pts":       func(value *companionVisionStatus) { value.PersonPTSUS-- },
 		"ambiguous": func(value *companionVisionStatus) { value.PersonCount = 2 },
 		"range":     func(value *companionVisionStatus) { value.PersonConfidenceMilli = 1001 },
+		"direction": func(value *companionVisionStatus) { value.PersonDirection = "behind" },
+		"version":   func(value *companionVisionStatus) { value.PersonStatusVersion = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			candidate := validVisionStatus()
@@ -256,6 +264,131 @@ func TestCompanionVisionStatusMapsPersonToVisitorOnly(t *testing.T) {
 				t.Fatalf("invalid status accepted: %+v", candidate)
 			}
 		})
+	}
+}
+
+func TestDecodeCompanionVisionStatusRejectsDuplicateKeys(t *testing.T) {
+	data, err := json.Marshal(validVisionStatus())
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := append(append([]byte{}, data[:len(data)-1]...),
+		[]byte(`,"generation":4}`)...)
+	if _, err := decodeCompanionVisionStatus(duplicate); err == nil {
+		t.Fatal("duplicate vision status key accepted")
+	}
+}
+
+func TestCompanionVisionStatusMapsNoneAndUncertainWithoutGreeting(t *testing.T) {
+	for name, configure := range map[string]func(*companionVisionStatus){
+		"none": func(status *companionVisionStatus) {
+			status.PersonDetections = 0
+			status.PersonEventSequence = 0
+			status.PersonState = "none"
+			status.PersonDirection = "none"
+			status.PersonCount = 0
+			status.PersonConfidenceMilli = 0
+			status.PersonTargetXMilli = 0
+			status.PersonTargetYMilli = 0
+			status.PersonTargetWidthMilli = 0
+			status.PersonTargetHeightMilli = 0
+			status.PersonTrackID = 0
+			status.PersonTargetValid = false
+			status.PersonTrackingAllowed = false
+		},
+		"uncertain": func(status *companionVisionStatus) {
+			status.PersonState = "uncertain"
+			status.PersonTrackingAllowed = false
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			machine, now := readyBehaviorMachine(t, true)
+			status := validVisionStatus()
+			configure(&status)
+			decision, err := machine.ApplyVisionStatus(now, status)
+			if err != nil || decision.GreetingRequested || machine.Snapshot().OwnerPresent {
+				t.Fatalf("decision=%+v snapshot=%+v err=%v", decision, machine.Snapshot(), err)
+			}
+			want := behaviorIdentityUncertain
+			if name == "none" {
+				want = behaviorIdentityNone
+			}
+			if machine.Snapshot().PersonIdentity != want {
+				t.Fatalf("identity=%q want=%q", machine.Snapshot().PersonIdentity, want)
+			}
+		})
+	}
+}
+
+func TestCompanionVisionStatusRejectsReplayEquivocationAndPTSRegression(t *testing.T) {
+	machine, now := readyBehaviorMachine(t, true)
+	status := validVisionStatus()
+	if _, err := machine.ApplyVisionStatus(now, status); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := machine.Snapshot()
+	decision, err := machine.ApplyVisionStatus(now, status)
+	if err != nil || decision.Reason != "person-presence-duplicate" ||
+		machine.Snapshot() != snapshot {
+		t.Fatalf("duplicate decision=%+v snapshot=%+v err=%v", decision, machine.Snapshot(), err)
+	}
+	equivocated := status
+	equivocated.PersonConfidenceMilli++
+	if _, err := machine.ApplyVisionStatus(now, equivocated); err == nil {
+		t.Fatal("same generation with changed metadata accepted")
+	}
+	regressed := status
+	regressed.Generation--
+	if _, err := machine.ApplyVisionStatus(now, regressed); err == nil {
+		t.Fatal("regressed generation accepted")
+	}
+	next := status
+	next.Generation++
+	next.ProbeLastPTS--
+	next.PersonPTSUS--
+	if _, err := machine.ApplyVisionStatus(now, next); err == nil {
+		t.Fatal("advanced generation with regressed PTS accepted")
+	}
+}
+
+func TestHardwareGenerationResetClearsVisionReplayBoundary(t *testing.T) {
+	machine, now := readyBehaviorMachine(t, true)
+	status := validVisionStatus()
+	if _, err := machine.ApplyVisionStatus(now, status); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := machine.ApplyHardwareEvent(
+		now, behaviorEvent(now, behaviorHardwareReady, behaviorIdentityNone, 2, 1, 1),
+	); err != nil {
+		t.Fatal(err)
+	}
+	cleared := machine.Snapshot()
+	if cleared.LastVisionGeneration != 0 || cleared.LastVisionDigest != "" ||
+		cleared.PersonIdentity != behaviorIdentityNone {
+		t.Fatalf("vision replay boundary not cleared: %+v", cleared)
+	}
+	status.Generation = 1
+	status.ProbeLastPTS = 1000
+	status.PersonPTSUS = 1000
+	if _, err := machine.ApplyVisionStatus(now, status); err != nil {
+		t.Fatalf("new hardware generation did not accept fresh vision source: %v", err)
+	}
+}
+
+func TestCompanionVisionStatusCannotOverwriteVerifiedOwner(t *testing.T) {
+	machine, now := readyBehaviorMachine(t, true)
+	if _, err := machine.ApplyHardwareEvent(
+		now, behaviorEvent(now, behaviorOwnerPresent, behaviorIdentityOwner, 1, 2, 2),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := machine.ApplyVisionStatus(now, validVisionStatus()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := machine.Snapshot()
+	if !snapshot.OwnerPresent || snapshot.PersonIdentity != behaviorIdentityOwner ||
+		snapshot.LastVisionGeneration != 3 {
+		t.Fatalf("generic vision changed verified owner: %+v", snapshot)
 	}
 }
 
@@ -306,6 +439,9 @@ func TestCompanionBehaviorStoreRoundTripAndMetadataGates(t *testing.T) {
 		t.Fatal(err)
 	}
 	machine, now := readyBehaviorMachine(t, true)
+	if _, err := machine.ApplyVisionStatus(now, validVisionStatus()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := machine.ApplyHardwareEvent(
 		now, behaviorEvent(now, behaviorOwnerPresent, behaviorIdentityOwner, 1, 2, 2),
 	); err != nil {

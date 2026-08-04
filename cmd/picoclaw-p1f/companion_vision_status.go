@@ -4,7 +4,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,23 +28,35 @@ type companionVisionStatus struct {
 	Generation              uint64 `json:"generation"`
 	Width                   uint64 `json:"width"`
 	Height                  uint64 `json:"height"`
+	ProbeLastPTS            uint64 `json:"last_pts"`
 	PersonProbe             bool   `json:"person_probe"`
 	PersonCold              bool   `json:"person_cold"`
 	PersonFrames            uint64 `json:"person_frames"`
+	PersonDetections        uint64 `json:"person_detections"`
+	PersonStatusVersion     uint64 `json:"person_status_version"`
+	PersonEventSequence     uint64 `json:"person_event_sequence"`
+	PersonFrameID           uint64 `json:"person_frame_id"`
+	PersonPTSUS             uint64 `json:"person_pts_us"`
 	PersonState             string `json:"person_state"`
+	PersonDirection         string `json:"person_direction"`
 	PersonCount             uint64 `json:"person_count"`
 	PersonConfidenceMilli   uint64 `json:"person_confidence_milli"`
 	PersonTargetXMilli      uint64 `json:"person_target_x_milli"`
 	PersonTargetYMilli      uint64 `json:"person_target_y_milli"`
 	PersonTargetWidthMilli  uint64 `json:"person_target_width_milli"`
 	PersonTargetHeightMilli uint64 `json:"person_target_height_milli"`
+	PersonTrackID           uint64 `json:"person_track_id"`
 	PersonTargetValid       bool   `json:"person_target_valid"`
 	PersonTrackingAllowed   bool   `json:"person_tracking_allowed"`
+	PersonShouldEmit        bool   `json:"person_should_emit"`
 }
 
 func decodeCompanionVisionStatus(data []byte) (companionVisionStatus, error) {
 	if len(data) == 0 || len(data) > maxCompanionVisionStatusBytes {
 		return companionVisionStatus{}, errors.New("vision status size is invalid")
+	}
+	if err := rejectDuplicateVisionStatusKeys(data); err != nil {
+		return companionVisionStatus{}, err
 	}
 	var status companionVisionStatus
 	if err := json.Unmarshal(data, &status); err != nil {
@@ -51,6 +66,50 @@ func decodeCompanionVisionStatus(data []byte) (companionVisionStatus, error) {
 		return companionVisionStatus{}, err
 	}
 	return status, nil
+}
+
+func rejectDuplicateVisionStatusKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if delimiter, ok := token.(json.Delim); !ok || delimiter != '{' {
+		return errors.New("vision status must be a JSON object")
+	}
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		token, err = decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return errors.New("vision status contains a non-string key")
+		}
+		if _, exists := seen[key]; exists {
+			return fmt.Errorf("vision status contains duplicate key %q", key)
+		}
+		seen[key] = struct{}{}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+	}
+	closing, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if delimiter, ok := closing.(json.Delim); !ok || delimiter != '}' {
+		return errors.New("vision status object is not closed")
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("vision status contains trailing JSON")
+	}
+	return nil
 }
 
 func validateCompanionVisionStatus(status companionVisionStatus) error {
@@ -63,26 +122,50 @@ func validateCompanionVisionStatus(status companionVisionStatus) error {
 		return errors.New("person result is not from a completed cold probe")
 	}
 	if status.Generation == 0 || status.Width != 640 || status.Height != 352 ||
-		status.PersonFrames != 16 {
+		status.PersonFrames != 16 || status.PersonFrameID != status.PersonFrames ||
+		status.PersonPTSUS == 0 || status.PersonPTSUS != status.ProbeLastPTS {
 		return errors.New("person result dimensions, generation or frame count mismatch")
 	}
-	if status.PersonCount > 200 || status.PersonConfidenceMilli > 1000 ||
+	if status.PersonDetections > 200 || status.PersonCount > status.PersonDetections ||
+		status.PersonStatusVersion != 1 ||
+		status.PersonEventSequence > status.PersonFrameID ||
+		(status.PersonShouldEmit && status.PersonEventSequence == 0) ||
+		status.PersonConfidenceMilli > 1000 ||
 		status.PersonTargetXMilli > 1000 || status.PersonTargetYMilli > 1000 ||
 		status.PersonTargetWidthMilli > 1000 || status.PersonTargetHeightMilli > 1000 {
 		return errors.New("person result metadata is out of range")
 	}
+	targetMetadataIsZero := status.PersonConfidenceMilli == 0 &&
+		status.PersonTargetXMilli == 0 && status.PersonTargetYMilli == 0 &&
+		status.PersonTargetWidthMilli == 0 && status.PersonTargetHeightMilli == 0 &&
+		status.PersonTrackID == 0
+	validDirection := status.PersonDirection == "left" ||
+		status.PersonDirection == "center" || status.PersonDirection == "right"
+	validTarget := status.PersonTargetValid && validDirection &&
+		status.PersonConfidenceMilli >= 600 &&
+		status.PersonTargetWidthMilli > 0 && status.PersonTargetHeightMilli > 0 &&
+		status.PersonTargetXMilli+status.PersonTargetWidthMilli <= 1000 &&
+		status.PersonTargetYMilli+status.PersonTargetHeightMilli <= 1000
 	switch status.PersonState {
 	case "none":
-		if status.PersonCount != 0 || status.PersonTargetValid || status.PersonTrackingAllowed {
+		if status.PersonCount != 0 || status.PersonTargetValid || status.PersonTrackingAllowed ||
+			status.PersonDirection != "none" || !targetMetadataIsZero {
 			return errors.New("none person result contains a target")
 		}
 	case "present":
-		if status.PersonCount != 1 || !status.PersonTargetValid {
+		if status.PersonCount != 1 || !validTarget || !status.PersonTrackingAllowed {
 			return errors.New("present person result is ambiguous")
 		}
 	case "uncertain":
 		if status.PersonTrackingAllowed {
 			return errors.New("uncertain person result allows tracking")
+		}
+		if status.PersonTargetValid {
+			if status.PersonCount != 1 || !validTarget {
+				return errors.New("uncertain person target is inconsistent")
+			}
+		} else if status.PersonDirection != "none" || !targetMetadataIsZero {
+			return errors.New("uncertain result has metadata without a target")
 		}
 	default:
 		return errors.New("person result state is unknown")
@@ -92,6 +175,15 @@ func validateCompanionVisionStatus(status companionVisionStatus) error {
 		return errors.New("tracking permission is inconsistent")
 	}
 	return nil
+}
+
+func (s companionVisionStatus) digest() (string, error) {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:]), nil
 }
 
 func (s companionVisionStatus) privacySafeIdentity() behaviorIdentity {
@@ -112,6 +204,28 @@ func (m *companionBehaviorMachine) ApplyVisionStatus(
 	if err := validateCompanionVisionStatus(status); err != nil {
 		return behaviorDecision{}, err
 	}
+	digest, err := status.digest()
+	if err != nil {
+		return behaviorDecision{}, err
+	}
+	if status.Generation < m.snapshot.LastVisionGeneration {
+		return behaviorDecision{}, errors.New("person result generation regressed")
+	}
+	if status.Generation == m.snapshot.LastVisionGeneration {
+		if digest != m.snapshot.LastVisionDigest {
+			return behaviorDecision{}, errors.New("person result generation equivocated")
+		}
+		return m.decision(now, "person-presence-duplicate"), nil
+	}
+	if m.snapshot.LastVisionPTSUS != 0 &&
+		status.PersonPTSUS <= m.snapshot.LastVisionPTSUS {
+		return behaviorDecision{}, errors.New("person result PTS did not advance")
+	}
+	m.snapshot.LastVisionGeneration = status.Generation
+	m.snapshot.LastVisionEventSequence = status.PersonEventSequence
+	m.snapshot.LastVisionFrameID = status.PersonFrameID
+	m.snapshot.LastVisionPTSUS = status.PersonPTSUS
+	m.snapshot.LastVisionDigest = digest
 	if !m.snapshot.OwnerPresent {
 		m.snapshot.PersonIdentity = status.privacySafeIdentity()
 	}
