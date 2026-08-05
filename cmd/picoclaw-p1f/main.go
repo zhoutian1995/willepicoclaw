@@ -873,11 +873,13 @@ const (
 	maxOutboxEntries           = 16
 	maxOutboxBytes             = 192 * 1024
 	maxOutboxEntryBytes        = 64 * 1024
+	maxPersistentOutboxBytes   = 128 * 1024 // stable state; peak reserves one atomic replacement
+	maxPeakOutboxBytes         = maxPersistentOutboxBytes + maxOutboxEntryBytes
 	maxOutboxIDBytes           = 512
 	activeRequestTTL           = 2 * time.Minute
 	deliveredTombstoneTTL      = 24 * time.Hour
-	maxDeliveredEntries        = 1024
-	maxDeliveredBytes          = 2 * 1024 * 1024
+	maxDeliveredEntries        = 64
+	maxDeliveredBytes          = 32 * 1024
 	maxDeliveredTombstoneBytes = 2 * 1024
 )
 
@@ -887,6 +889,7 @@ var (
 	errFinalTextTooLarge     = errors.New("final text exceeds byte limit")
 	errOutboxFull            = errors.New("outbox capacity reached")
 	errDeliveredFull         = errors.New("delivered tombstone capacity reached")
+	errOutboxStorageFull     = errors.New("outbox persistent storage capacity reached")
 )
 
 func newSessionExecutor() *sessionExecutor {
@@ -2576,6 +2579,7 @@ type diskOutbox struct {
 	deliveredCount      int
 	maxDeliveredEntries int
 	maxDeliveredBytes   int64
+	maxPersistentBytes  int64
 	deliveredTTL        time.Duration
 	now                 func() time.Time
 	nextOrder           uint64
@@ -2843,8 +2847,10 @@ func decodeOutboxEntry(data []byte) (outboxEntry, error) {
 }
 
 func newDiskOutbox(stateDir string) (*diskOutbox, error) {
-	return newDiskOutboxWithLimits(
+	return newDiskOutboxWithStorageLimits(
 		stateDir, maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+		maxDeliveredEntries, maxDeliveredBytes, maxPersistentOutboxBytes,
+		deliveredTombstoneTTL, time.Now,
 	)
 }
 
@@ -2868,11 +2874,29 @@ func newDiskOutboxWithAllLimits(
 	deliveredTTL time.Duration,
 	now func() time.Time,
 ) (*diskOutbox, error) {
+	committedActiveBytes := maxBytes - maxEntryBytes
+	return newDiskOutboxWithStorageLimits(
+		stateDir, maxEntries, maxBytes, maxEntryBytes,
+		maxDelivered, maxDeliveredBytes, committedActiveBytes+maxDeliveredBytes,
+		deliveredTTL, now,
+	)
+}
+
+func newDiskOutboxWithStorageLimits(
+	stateDir string,
+	maxEntries int,
+	maxBytes, maxEntryBytes int64,
+	maxDelivered int,
+	maxDeliveredBytes, maxPersistentBytes int64,
+	deliveredTTL time.Duration,
+	now func() time.Time,
+) (*diskOutbox, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return nil, errors.New("runtime state_dir is required for the P1F outbox")
 	}
 	if maxEntries <= 0 || maxBytes <= 0 || maxEntryBytes <= 0 || maxEntryBytes >= maxBytes ||
-		maxDelivered <= 0 || maxDeliveredBytes <= 0 || deliveredTTL <= 0 || now == nil {
+		maxDelivered <= 0 || maxDeliveredBytes <= 0 || maxPersistentBytes <= 0 ||
+		deliveredTTL <= 0 || now == nil {
 		return nil, errors.New("invalid outbox limits")
 	}
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
@@ -2896,7 +2920,8 @@ func newDiskOutboxWithAllLimits(
 		dir: directory, maxEntries: maxEntries, maxBytes: maxBytes,
 		maxEntryBytes: maxEntryBytes, nextOrder: 1,
 		maxDeliveredEntries: maxDelivered, maxDeliveredBytes: maxDeliveredBytes,
-		deliveredTTL: deliveredTTL, now: now, records: make(map[string]outboxRecord),
+		maxPersistentBytes: maxPersistentBytes,
+		deliveredTTL:       deliveredTTL, now: now, records: make(map[string]outboxRecord),
 	}
 	if err := outbox.scanLocked(); err != nil {
 		return nil, err
@@ -3062,6 +3087,10 @@ func (o *diskOutbox) scanLocked() error {
 				o.nextOrder = entry.Order + 1
 			}
 		}
+		if o.totalBytes+o.deliveredBytes > o.maxPersistentBytes {
+			return fmt.Errorf("%w while scanning: active=%d delivered=%d limit=%d",
+				errOutboxStorageFull, o.totalBytes, o.deliveredBytes, o.maxPersistentBytes)
+		}
 	}
 	if removedFile {
 		if err := syncDirectory(o.dir); err != nil {
@@ -3123,6 +3152,10 @@ func (o *diskOutbox) writeEntryLocked(entry outboxEntry) error {
 	if projectedDeliveredCount > o.maxDeliveredEntries || projectedDeliveredBytes > o.maxDeliveredBytes {
 		return fmt.Errorf("%w: entries=%d bytes=%d", errDeliveredFull,
 			projectedDeliveredCount, projectedDeliveredBytes)
+	}
+	if projectedActiveBytes+projectedDeliveredBytes > o.maxPersistentBytes {
+		return fmt.Errorf("%w: active=%d delivered=%d limit=%d", errOutboxStorageFull,
+			projectedActiveBytes, projectedDeliveredBytes, o.maxPersistentBytes)
 	}
 
 	fileName := outboxFileName(entry.MessageID)
@@ -3502,6 +3535,10 @@ func (o *diskOutbox) reserveDeliveredCapacity() error {
 		return fmt.Errorf("%w: reserved entries=%d bytes=%d", errDeliveredFull,
 			reservedEntries, reservedBytes)
 	}
+	if reservedBytes > o.maxPersistentBytes {
+		return fmt.Errorf("%w: reserved delivered bytes=%d limit=%d",
+			errOutboxStorageFull, reservedBytes, o.maxPersistentBytes)
+	}
 	return nil
 }
 
@@ -3516,6 +3553,10 @@ func (o *diskOutbox) validateDeliveredReservations() error {
 	if reservedEntries > o.maxDeliveredEntries || reservedBytes > o.maxDeliveredBytes {
 		return fmt.Errorf("%w: recovered entries=%d bytes=%d", errDeliveredFull,
 			reservedEntries, reservedBytes)
+	}
+	if reservedBytes > o.maxPersistentBytes {
+		return fmt.Errorf("%w: recovered delivered bytes=%d limit=%d",
+			errOutboxStorageFull, reservedBytes, o.maxPersistentBytes)
 	}
 	return nil
 }
@@ -4160,19 +4201,10 @@ func loadTLSConfig(caBundle string) (*tls.Config, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}, nil
 }
 
-func setupLogging(stateDir string) (func(), error) {
-	if stateDir == "" {
-		return func() {}, nil
-	}
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(filepath.Join(stateDir, "picoclaw-p1f.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return nil, err
-	}
-	log.SetOutput(io.MultiWriter(os.Stderr, file))
-	return func() { file.Close() }, nil
+func setupLogging(_ string) (func(), error) {
+	previous := log.Writer()
+	log.SetOutput(os.Stderr)
+	return func() { log.SetOutput(previous) }, nil
 }
 
 type hardwareShutdownStopper interface {

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1557,9 +1558,12 @@ func TestDiskOutboxPersistsAtomicallyAndRejectsChangedDuplicate(t *testing.T) {
 }
 
 func TestDiskOutboxEnforcesItemAndByteLimits(t *testing.T) {
-	if maxOutboxEntries != 16 || maxOutboxBytes != 192*1024 || maxOutboxEntryBytes != 64*1024 {
-		t.Fatalf("production limits changed: entries=%d bytes=%d entry=%d",
-			maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes)
+	if maxOutboxEntries != 16 || maxOutboxBytes != 192*1024 || maxOutboxEntryBytes != 64*1024 ||
+		maxDeliveredEntries != 64 || maxDeliveredBytes != 32*1024 ||
+		maxPersistentOutboxBytes != 128*1024 || maxPeakOutboxBytes != 192*1024 {
+		t.Fatalf("production limits changed: active_entries=%d active_bytes=%d entry=%d delivered_entries=%d delivered_bytes=%d persistent=%d peak=%d",
+			maxOutboxEntries, maxOutboxBytes, maxOutboxEntryBytes,
+			maxDeliveredEntries, maxDeliveredBytes, maxPersistentOutboxBytes, maxPeakOutboxBytes)
 	}
 	t.Run("item count", func(t *testing.T) {
 		outbox, err := newDiskOutboxWithLimits(
@@ -1606,6 +1610,66 @@ func TestDiskOutboxEnforcesItemAndByteLimits(t *testing.T) {
 			t.Fatalf("outbox stats after rejection = count:%d bytes:%d limit:%d", count, size, limit)
 		}
 	})
+	t.Run("combined persistent bytes", func(t *testing.T) {
+		stateDir := t.TempDir()
+		outbox, err := newDiskOutboxWithStorageLimits(
+			stateDir, 4, 2*maxOutboxEntryBytes, maxOutboxEntryBytes,
+			4, 4*maxDeliveredTombstoneBytes, 2*maxOutboxEntryBytes,
+			time.Hour, time.Now,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message := testRoutedMessage("delivered-first", "hello")
+		if _, _, err := outbox.persistReceived(message); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := outbox.markAnswered(message.messageID, "reply", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := outbox.markDelivered(message.messageID, messageUUID(message.messageID)); err != nil {
+			t.Fatal(err)
+		}
+		deliveredSize := outbox.records[message.messageID].size
+		outbox.maxPersistentBytes = deliveredSize
+		if _, _, err := outbox.persistReceived(testRoutedMessage("active-overflow", "hello")); !errors.Is(err, errOutboxStorageFull) {
+			t.Fatalf("combined overflow error = %v, want persistent storage full", err)
+		}
+		if count, size := outbox.stats(); count != 0 || size != 0 {
+			t.Fatalf("rejected active entry changed stats: count=%d bytes=%d", count, size)
+		}
+		if count, size := outbox.deliveredStats(); count != 1 || size != deliveredSize {
+			t.Fatalf("rejected active entry changed tombstone stats: count=%d bytes=%d", count, size)
+		}
+		if _, err := newDiskOutboxWithStorageLimits(
+			stateDir, 4, 2*maxOutboxEntryBytes, maxOutboxEntryBytes,
+			4, 4*maxDeliveredTombstoneBytes, deliveredSize-1,
+			time.Hour, time.Now,
+		); !errors.Is(err, errOutboxStorageFull) {
+			t.Fatalf("recovery overflow error = %v, want persistent storage full", err)
+		}
+	})
+}
+
+func TestSetupLoggingUsesStderrWithoutPersistentLog(t *testing.T) {
+	stateDir := t.TempDir()
+	previous := log.Writer()
+	closeLog, err := setupLogging(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.SetOutput(previous)
+	if log.Writer() != os.Stderr {
+		t.Fatalf("runtime log writer = %T, want stderr", log.Writer())
+	}
+	closeLog()
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("ordinary logging created persistent state files: %#v", entries)
+	}
 }
 
 func TestDiskOutboxRejectsUnsafeFiles(t *testing.T) {
@@ -1919,6 +1983,10 @@ func TestDisabledModeUsesDurableReplyWithoutModelOrHistory(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			previousLog := log.Writer()
+			var runtimeLog bytes.Buffer
+			log.SetOutput(&runtimeLog)
+			defer log.SetOutput(previousLog)
 			outbox := newTestOutbox(t)
 			var modelCalls atomic.Int32
 			modelTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -1987,6 +2055,9 @@ func TestDisabledModeUsesDurableReplyWithoutModelOrHistory(t *testing.T) {
 			svc.sessions.mu.Unlock()
 			if sessionCount != 0 {
 				t.Fatalf("disabled session history count = %d", sessionCount)
+			}
+			if strings.Contains(runtimeLog.String(), test.text) {
+				t.Fatalf("disabled runtime log leaked incoming message body: %q", runtimeLog.String())
 			}
 		})
 	}
