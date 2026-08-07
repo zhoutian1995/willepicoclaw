@@ -49,6 +49,9 @@ type companionVisionStatus struct {
 	PersonTargetValid       bool   `json:"person_target_valid"`
 	PersonTrackingAllowed   bool   `json:"person_tracking_allowed"`
 	PersonShouldEmit        bool   `json:"person_should_emit"`
+	IdentityState           string `json:"identity_state,omitempty"`
+	IdentitySimilarityMilli uint64 `json:"identity_similarity_milli,omitempty"`
+	IdentityGeneration      uint64 `json:"identity_generation,omitempty"`
 }
 
 func decodeCompanionVisionStatus(data []byte) (companionVisionStatus, error) {
@@ -174,6 +177,35 @@ func validateCompanionVisionStatus(status companionVisionStatus) error {
 		(status.PersonState != "present" || !status.PersonTargetValid) {
 		return errors.New("tracking permission is inconsistent")
 	}
+	switch status.IdentityState {
+	case "":
+		if status.IdentitySimilarityMilli != 0 || status.IdentityGeneration != 0 {
+			return errors.New("identity metadata exists without a classification")
+		}
+	case "none":
+		if status.PersonState != "none" || status.IdentitySimilarityMilli != 0 ||
+			status.IdentityGeneration == 0 {
+			return errors.New("none identity is inconsistent with person presence")
+		}
+	case "owner":
+		if status.PersonState != "present" || status.PersonCount != 1 ||
+			status.IdentitySimilarityMilli < 500 ||
+			status.IdentitySimilarityMilli > 1000 || status.IdentityGeneration == 0 {
+			return errors.New("owner identity is inconsistent with the person result")
+		}
+	case "visitor":
+		if status.PersonState != "present" || status.PersonCount != 1 ||
+			status.IdentitySimilarityMilli > 1000 || status.IdentityGeneration == 0 {
+			return errors.New("visitor identity is inconsistent with the person result")
+		}
+	case "uncertain":
+		if status.PersonState == "none" || status.IdentitySimilarityMilli > 1000 ||
+			status.IdentityGeneration == 0 {
+			return errors.New("uncertain identity is inconsistent with the person result")
+		}
+	default:
+		return errors.New("identity result state is unknown")
+	}
 	return nil
 }
 
@@ -187,6 +219,16 @@ func (s companionVisionStatus) digest() (string, error) {
 }
 
 func (s companionVisionStatus) privacySafeIdentity() behaviorIdentity {
+	switch s.IdentityState {
+	case "owner":
+		return behaviorIdentityOwner
+	case "visitor":
+		return behaviorIdentityVisitor
+	case "uncertain":
+		return behaviorIdentityUncertain
+	case "none":
+		return behaviorIdentityNone
+	}
 	switch s.PersonState {
 	case "none":
 		return behaviorIdentityNone
@@ -226,10 +268,43 @@ func (m *companionBehaviorMachine) ApplyVisionStatus(
 	m.snapshot.LastVisionFrameID = status.PersonFrameID
 	m.snapshot.LastVisionPTSUS = status.PersonPTSUS
 	m.snapshot.LastVisionDigest = digest
-	if !m.snapshot.OwnerPresent {
-		m.snapshot.PersonIdentity = status.privacySafeIdentity()
+	if !m.snapshot.HardwareReady {
+		m.snapshot.HardwareReady = true
+		m.snapshot.HardwareGeneration = status.Generation
 	}
-	return m.decision(now, "person-presence-without-owner-identity"), nil
+	identity := status.privacySafeIdentity()
+	if identity == behaviorIdentityOwner {
+		newArrival := !m.snapshot.OwnerPresent
+		m.snapshot.OwnerPresent = true
+		m.snapshot.PersonIdentity = behaviorIdentityOwner
+		if newArrival {
+			if m.snapshot.ArrivalCycle == ^uint64(0) {
+				return behaviorDecision{}, errors.New("arrival cycle counter is exhausted")
+			}
+			m.snapshot.ArrivalCycle++
+			m.snapshot.HandledArrivalCycle = m.snapshot.ArrivalCycle
+			blocked := m.snapshot.Privacy || m.snapshot.Sleeping ||
+				m.snapshot.Muted || m.snapshot.Faulted || m.snapshot.Stopping ||
+				now.UnixMilli() < m.snapshot.CooldownUntilUnixMilli
+			if !blocked {
+				m.snapshot.GreetingPending = true
+				m.snapshot.ActiveState = behaviorOwnerArrival
+				decision := m.decision(now, "owner-arrival-from-vision")
+				decision.GreetingRequested = true
+				decision.LocalOnly = !m.snapshot.NetworkOnline
+				return decision, nil
+			}
+		}
+	} else if status.IdentityState != "" && m.snapshot.OwnerPresent {
+		m.snapshot.OwnerPresent = false
+		m.snapshot.PersonIdentity = identity
+		m.snapshot.GreetingPending = false
+		m.snapshot.GreetingInProgress = false
+		m.snapshot.ActiveState = behaviorIdle
+	} else if !m.snapshot.OwnerPresent {
+		m.snapshot.PersonIdentity = identity
+	}
+	return m.decision(now, "vision-identity"), nil
 }
 
 func (c *unixHardwareActionClient) VisionStatus(

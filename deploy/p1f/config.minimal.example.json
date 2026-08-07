@@ -22,5 +22,10 @@
   "hardware": {
     "socket_path": "/var/run/p1f-hwsvc.sock",
     "action_timeout_millis": 15000
+  },
+  "companion": {
+    "enabled": true,
+    "poll_interval_millis": 1000,
+    "greeting_cooldown_seconds": 300
   }
 }

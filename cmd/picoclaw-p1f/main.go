@@ -472,6 +472,11 @@ type config struct {
 		SocketPath          string `json:"socket_path"`
 		ActionTimeoutMillis int    `json:"action_timeout_millis"`
 	} `json:"hardware"`
+	Companion struct {
+		Enabled                 bool `json:"enabled"`
+		PollIntervalMillis      int  `json:"poll_interval_millis"`
+		GreetingCooldownSeconds int  `json:"greeting_cooldown_seconds"`
+	} `json:"companion"`
 }
 
 func normalizeHardwareConfig(cfg *config) error {
@@ -491,6 +496,30 @@ func normalizeHardwareConfig(cfg *config) error {
 		cfg.Hardware.ActionTimeoutMillis > maxActionTimeoutMS {
 		return fmt.Errorf("hardware action_timeout_millis must be between %d and %d",
 			minActionTimeoutMS, maxActionTimeoutMS)
+	}
+	return nil
+}
+
+func normalizeCompanionConfig(cfg *config) error {
+	if !cfg.Companion.Enabled {
+		return nil
+	}
+	if cfg.Runtime.StateDir == "" {
+		return errors.New("companion mode requires runtime state_dir")
+	}
+	if cfg.Companion.PollIntervalMillis == 0 {
+		cfg.Companion.PollIntervalMillis = 1000
+	}
+	if cfg.Companion.PollIntervalMillis < 250 ||
+		cfg.Companion.PollIntervalMillis > 60000 {
+		return errors.New("companion poll_interval_millis must be between 250 and 60000")
+	}
+	if cfg.Companion.GreetingCooldownSeconds == 0 {
+		cfg.Companion.GreetingCooldownSeconds = 300
+	}
+	if cfg.Companion.GreetingCooldownSeconds < 1 ||
+		cfg.Companion.GreetingCooldownSeconds > 86400 {
+		return errors.New("companion greeting_cooldown_seconds must be between 1 and 86400")
 	}
 	return nil
 }
@@ -611,6 +640,9 @@ func loadConfig(path string) (*config, error) {
 		cfg.Runtime.NTPServers = []string{"ntp.aliyun.com", "time.cloudflare.com", "pool.ntp.org"}
 	}
 	if err := normalizeHardwareConfig(&cfg); err != nil {
+		return nil, err
+	}
+	if err := normalizeCompanionConfig(&cfg); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -1609,6 +1641,7 @@ type service struct {
 	token       string
 	tokenTill   time.Time
 	tlsConfig   *tls.Config
+	companion   *companionRuntime
 }
 
 func disabledReplyFor(userText string) string {
@@ -4095,6 +4128,9 @@ func newService(cfg *config) (*service, error) {
 	if err := normalizeHardwareConfig(cfg); err != nil {
 		return nil, err
 	}
+	if err := normalizeCompanionConfig(cfg); err != nil {
+		return nil, err
+	}
 	modelMode, err := normalizeModelMode(cfg.Model.Mode)
 	if err != nil {
 		return nil, err
@@ -4170,7 +4206,7 @@ func newService(cfg *config) (*service, error) {
 			httpClient:    &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport.Clone()},
 		}
 	}
-	return &service{
+	svc := &service{
 		cfg: cfg, appSecret: appSecret, verify: verify, encrypt: encrypt,
 		model: model,
 		hwsvc: newUnixHardwareActionClient(
@@ -4183,7 +4219,31 @@ func newService(cfg *config) (*service, error) {
 		outbox:    outbox,
 		http:      &http.Client{Timeout: time.Duration(cfg.Model.TimeoutSecs) * time.Second, Transport: transport},
 		tlsConfig: tlsConfig,
-	}, nil
+	}
+	if cfg.Companion.Enabled {
+		interfaces, interfaceErr := net.Interfaces()
+		if interfaceErr != nil {
+			return nil, fmt.Errorf("enumerate interfaces for companion device ID: %w", interfaceErr)
+		}
+		deviceID := runtimeDeviceID(interfaces)
+		if !validRuntimeDeviceID(deviceID) {
+			return nil, errors.New("companion mode requires P1F_DEVICE_ID or a P1F network interface MAC")
+		}
+		hardware, ok := svc.hwsvc.(companionHardwareClient)
+		if !ok {
+			return nil, errors.New("hardware client does not provide companion vision status")
+		}
+		svc.companion, err = newCompanionRuntime(
+			cfg.Runtime.StateDir, deviceID, hardware,
+			time.Duration(cfg.Companion.PollIntervalMillis)*time.Millisecond,
+			time.Duration(cfg.Companion.GreetingCooldownSeconds)*time.Second,
+			time.Duration(cfg.Hardware.ActionTimeoutMillis)*time.Millisecond,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("initialize companion runtime: %w", err)
+		}
+	}
+	return svc, nil
 }
 
 func loadTLSConfig(caBundle string) (*tls.Config, error) {
@@ -4227,6 +4287,32 @@ func stopHardwareForShutdown(svc *service, timeout time.Duration) error {
 	return nil
 }
 
+var companionCloudRetryDelay = 2 * time.Second
+
+func waitForCompanionCloud(
+	ctx context.Context, fetchBot func(context.Context) error,
+) error {
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := fetchBot(attemptCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("companion cloud unavailable; local behavior remains active: %v", err)
+		timer := time.NewTimer(companionCloudRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func runService(
 	parent context.Context,
 	svc *service,
@@ -4259,6 +4345,22 @@ func runService(
 		cancel()
 		<-monitorDone
 	}()
+	companionDone := make(chan struct{})
+	if svc.companion != nil {
+		if err := svc.companion.SetNetworkOnline(false); err != nil {
+			log.Printf("persist companion offline state: %v", err)
+		}
+		go func() {
+			defer close(companionDone)
+			svc.companion.Run(ctx)
+		}()
+	} else {
+		close(companionDone)
+	}
+	defer func() {
+		cancel()
+		<-companionDone
+	}()
 
 	botInfoCtx, botInfoCancel := context.WithTimeout(ctx, 30*time.Second)
 	var err error
@@ -4277,6 +4379,10 @@ func runService(
 		}
 	}
 	botInfoCancel()
+	if err != nil && svc.companion != nil {
+		log.Printf("initial companion cloud connection failed; retrying in background: %v", err)
+		err = waitForCompanionCloud(ctx, fetchBot)
+	}
 	if err != nil {
 		select {
 		case <-externalStop:
@@ -4284,6 +4390,11 @@ func runService(
 		default:
 		}
 		return fmt.Errorf("fetch Feishu bot open_id: %w", err)
+	}
+	if svc.companion != nil {
+		if err := svc.companion.SetNetworkOnline(true); err != nil {
+			log.Printf("persist companion online state: %v", err)
+		}
 	}
 	if err := svc.recoverOutbox(ctx); err != nil {
 		svc.executor.stopAccepting()
@@ -4309,7 +4420,37 @@ func runService(
 		return resultErr
 	}
 
-	runErr := receive(ctx)
+	var runErr error
+	if svc.companion == nil {
+		runErr = receive(ctx)
+	} else {
+		for {
+			runErr = receive(ctx)
+			if ctx.Err() != nil {
+				break
+			}
+			if err := svc.companion.SetNetworkOnline(false); err != nil {
+				log.Printf("persist companion offline state: %v", err)
+			}
+			if runErr == nil {
+				log.Printf("companion cloud connection stopped; local behavior remains active")
+			} else {
+				log.Printf("companion cloud connection stopped; local behavior remains active: %v", runErr)
+			}
+			if err := waitForCompanionCloud(ctx, fetchBot); err != nil {
+				runErr = err
+				break
+			}
+			if err := svc.companion.SetNetworkOnline(true); err != nil {
+				log.Printf("persist companion online state: %v", err)
+			}
+		}
+	}
+	if svc.companion != nil {
+		if err := svc.companion.SetNetworkOnline(false); err != nil {
+			log.Printf("persist companion offline state: %v", err)
+		}
+	}
 	externallyStopped := false
 	select {
 	case <-externalStop:
