@@ -476,6 +476,21 @@ type config struct {
 		Enabled                 bool `json:"enabled"`
 		PollIntervalMillis      int  `json:"poll_interval_millis"`
 		GreetingCooldownSeconds int  `json:"greeting_cooldown_seconds"`
+		Voice                   struct {
+			Enabled            bool   `json:"enabled"`
+			CueBinary          string `json:"cue_binary"`
+			CaptureBinary      string `json:"capture_binary"`
+			KWSBinary          string `json:"kws_binary"`
+			CapturePath        string `json:"capture_path"`
+			KWSModelPath       string `json:"kws_model_path"`
+			KWSUnitsPath       string `json:"kws_units_path"`
+			KWSKeywordsPath    string `json:"kws_keywords_path"`
+			WakePhrase         string `json:"wake_phrase"`
+			TranscriptionModel string `json:"transcription_model"`
+			CueTimeoutSeconds  int    `json:"cue_timeout_seconds"`
+			CaptureTimeoutSecs int    `json:"capture_timeout_seconds"`
+			KWSTimeoutSeconds  int    `json:"kws_timeout_seconds"`
+		} `json:"voice"`
 	} `json:"companion"`
 }
 
@@ -502,7 +517,7 @@ func normalizeHardwareConfig(cfg *config) error {
 
 func normalizeCompanionConfig(cfg *config) error {
 	if !cfg.Companion.Enabled {
-		return nil
+		return normalizeCompanionVoiceConfig(cfg)
 	}
 	if cfg.Runtime.StateDir == "" {
 		return errors.New("companion mode requires runtime state_dir")
@@ -520,6 +535,9 @@ func normalizeCompanionConfig(cfg *config) error {
 	if cfg.Companion.GreetingCooldownSeconds < 1 ||
 		cfg.Companion.GreetingCooldownSeconds > 86400 {
 		return errors.New("companion greeting_cooldown_seconds must be between 1 and 86400")
+	}
+	if err := normalizeCompanionVoiceConfig(cfg); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1642,6 +1660,7 @@ type service struct {
 	tokenTill   time.Time
 	tlsConfig   *tls.Config
 	companion   *companionRuntime
+	voice       *companionVoicePipeline
 }
 
 func disabledReplyFor(userText string) string {
@@ -4243,6 +4262,21 @@ func newService(cfg *config) (*service, error) {
 			return nil, fmt.Errorf("initialize companion runtime: %w", err)
 		}
 	}
+	if cfg.Companion.Voice.Enabled {
+		if model == nil {
+			return nil, errors.New("companion voice requires the cloud model")
+		}
+		svc.voice, err = newCompanionVoicePipelineFromConfig(
+			cfg, apiKey, customHeaders,
+			&http.Client{
+				Timeout:   time.Duration(cfg.Model.TimeoutSecs) * time.Second,
+				Transport: transport.Clone(),
+			},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("initialize companion voice: %w", err)
+		}
+	}
 	return svc, nil
 }
 
@@ -4487,6 +4521,8 @@ func main() {
 	registerHardwareProbeFlags()
 	configPath := flag.String("config", "/run/robot/state/config.json", "configuration file")
 	showVersion := flag.Bool("version", false, "print version")
+	voiceOnce := flag.Bool("companion-voice-once", false,
+		"run one local wake, transcription, and cloud reply turn")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -4514,6 +4550,18 @@ func main() {
 	svc, err := newService(cfg)
 	if err != nil {
 		log.Fatalf("initialize service: %v", err)
+	}
+	if *voiceOnce {
+		voiceCtx, voiceCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		turn, voiceErr := svc.runCompanionVoiceOnce(voiceCtx)
+		voiceCancel()
+		if voiceErr != nil {
+			log.Fatalf("companion voice turn: %v", voiceErr)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(turn); err != nil {
+			log.Fatalf("write companion voice result: %v", err)
+		}
+		return
 	}
 	domain := "https://open.feishu.cn"
 	if cfg.Feishu.IsLark {

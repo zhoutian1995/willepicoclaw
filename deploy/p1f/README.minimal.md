@@ -84,6 +84,19 @@ thinking card is the authoritative user-visible processing state. Only the
 final answer is committed to session history; partial chunks and message text
 are not written to normal logs.
 
+The optional companion.voice block adds one local voice turn without
+changing the Feishu event path. -companion-voice-once runs a fixed sequence: a
+bounded low-volume cue, an eight-second ADC WAV capture, a separate KWS process,
+an OpenAI-compatible /audio/transcriptions request, one chat completion, and
+the existing semantic-action resolver. The cue is retried at most three times.
+The capture is a single regular file of at most 1 MiB and is deleted on every
+exit. ADC capture and KWS remain separate OS processes because the C13 IPU
+shuts down when both runtimes are opened in one process lineage. A no-wake
+result exits successfully with wake_detected=false and does not call
+transcription or the chat model. Live positive wake/transcription acceptance
+remains a later human-assisted board check; host tests cover the complete
+positive cloud turn.
+
 It intentionally excludes the general PicoClaw gateway, other channels, media,
 tools, skills, MCP, cron, SQLite, long-term memory, and self-update.
 

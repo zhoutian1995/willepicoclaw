@@ -26,6 +26,21 @@
   "companion": {
     "enabled": true,
     "poll_interval_millis": 1000,
-    "greeting_cooldown_seconds": 300
+    "greeting_cooldown_seconds": 300,
+    "voice": {
+      "enabled": false,
+      "cue_binary": "/tmp/p1f-audio-c13-probe",
+      "capture_binary": "/tmp/p1f-kws-audio-c13-probe",
+      "kws_binary": "/tmp/sgs_demo_audio_kws",
+      "capture_path": "/tmp/kws_capture.wav",
+      "kws_model_path": "/tmp/p1f-kws-help-call-share.img",
+      "kws_units_path": "/tmp/p1f-kws-units.txt",
+      "kws_keywords_path": "/tmp/p1f-kws-keywords.txt",
+      "wake_phrase": "呼叫手机",
+      "transcription_model": "gpt-4o-mini-transcribe",
+      "cue_timeout_seconds": 15,
+      "capture_timeout_seconds": 20,
+      "kws_timeout_seconds": 40
+    }
   }
 }
