@@ -24,6 +24,23 @@ type fakeCompanionHardware struct {
 	identityErr   error
 }
 
+type fakeCompanionGreetingSpeaker struct {
+	calls int
+	text  string
+	err   error
+}
+
+func (f *fakeCompanionGreetingSpeaker) Speak(
+	ctx context.Context, text string,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.calls++
+	f.text = text
+	return f.err
+}
+
 func (f *fakeCompanionHardware) VisionStatus(context.Context) (companionVisionStatus, error) {
 	f.visionCalls++
 	return f.status, f.err
@@ -163,6 +180,55 @@ func TestCompanionRuntimeGreetsVerifiedOwnerOnce(t *testing.T) {
 		hardware.identityCalls != 2 {
 		t.Fatalf("duplicate poll actions=%d follow=%d identity=%d",
 			hardware.actionCalls, hardware.followCalls, hardware.identityCalls)
+	}
+}
+
+func TestCompanionRuntimePrefersSpokenGreeting(t *testing.T) {
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("owner", 1, 1_000_000),
+		result: hardwareActionResult{Status: "completed", Action: "play-cue"},
+	}
+	speaker := &fakeCompanionGreetingSpeaker{}
+	runtime := newTestCompanionRuntime(t, hardware)
+	if err := runtime.ConfigureSpokenGreeting(speaker, "welcome home"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if speaker.calls != 1 || speaker.text != "welcome home" {
+		t.Fatalf("spoken greeting calls=%d text=%q", speaker.calls, speaker.text)
+	}
+	if hardware.actionCalls != 0 {
+		t.Fatalf("spoken greeting also played %d cue actions", hardware.actionCalls)
+	}
+	if snapshot := runtime.machine.Snapshot(); snapshot.ActiveState != behaviorWaitingWake ||
+		snapshot.GreetingPending || snapshot.GreetingInProgress {
+		t.Fatalf("spoken greeting snapshot=%+v", snapshot)
+	}
+}
+
+func TestCompanionRuntimeFallsBackToCueWhenSpeechFails(t *testing.T) {
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("owner", 1, 1_000_000),
+		result: hardwareActionResult{Status: "completed", Action: "play-cue"},
+	}
+	speaker := &fakeCompanionGreetingSpeaker{err: errors.New("tts offline")}
+	runtime := newTestCompanionRuntime(t, hardware)
+	if err := runtime.ConfigureSpokenGreeting(speaker, "welcome home"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if speaker.calls != 1 || hardware.actionCalls != 1 ||
+		hardware.action != "play-cue" {
+		t.Fatalf("speech calls=%d cue actions=%d action=%q",
+			speaker.calls, hardware.actionCalls, hardware.action)
+	}
+	if snapshot := runtime.machine.Snapshot(); snapshot.ActiveState != behaviorWaitingWake ||
+		snapshot.GreetingPending || snapshot.GreetingInProgress {
+		t.Fatalf("fallback greeting snapshot=%+v", snapshot)
 	}
 }
 

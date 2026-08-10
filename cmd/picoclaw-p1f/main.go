@@ -476,6 +476,7 @@ type config struct {
 		Enabled                 bool   `json:"enabled"`
 		PollIntervalMillis      int    `json:"poll_interval_millis"`
 		GreetingCooldownSeconds int    `json:"greeting_cooldown_seconds"`
+		GreetingText            string `json:"greeting_text"`
 		ControlSocketPath       string `json:"control_socket_path"`
 		Voice                   struct {
 			Enabled                  bool   `json:"enabled"`
@@ -543,6 +544,15 @@ func normalizeCompanionConfig(cfg *config) error {
 	if cfg.Companion.GreetingCooldownSeconds < 1 ||
 		cfg.Companion.GreetingCooldownSeconds > 86400 {
 		return errors.New("companion greeting_cooldown_seconds must be between 1 and 86400")
+	}
+	cfg.Companion.GreetingText = strings.TrimSpace(cfg.Companion.GreetingText)
+	if cfg.Companion.GreetingText == "" {
+		cfg.Companion.GreetingText = defaultCompanionGreetingText
+	}
+	if !utf8.ValidString(cfg.Companion.GreetingText) ||
+		len(cfg.Companion.GreetingText) > maxSpeechTextBytes ||
+		utf8.RuneCountInString(cfg.Companion.GreetingText) > maxSpeechTextRunes {
+		return errors.New("companion greeting_text is invalid or too long")
 	}
 	if cfg.Companion.ControlSocketPath == "" {
 		cfg.Companion.ControlSocketPath = defaultCompanionControlSocket
@@ -4352,6 +4362,12 @@ func newService(cfg *config) (*service, error) {
 			return nil, fmt.Errorf("initialize companion voice: %w", err)
 		}
 		if svc.companion != nil {
+			if err := svc.companion.ConfigureSpokenGreeting(
+				svc.voice.speaker, cfg.Companion.GreetingText,
+			); err != nil {
+				return nil, fmt.Errorf(
+					"initialize companion spoken greeting: %w", err)
+			}
 			svc.voiceRuntime, err = newCompanionVoiceRuntime(
 				svc.companion.VoiceWindowOpen,
 				svc.runCompanionVoiceOnce,

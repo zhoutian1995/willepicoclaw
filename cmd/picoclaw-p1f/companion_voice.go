@@ -26,7 +26,7 @@ const (
 	maxVoiceCommandOutput  = 64 * 1024
 	maxVoiceCaptureBytes   = 1024 * 1024
 	maxTranscriptionBytes  = 64 * 1024
-	defaultWakePhrase      = "呼叫手机"
+	defaultWakePhrase      = "你好小派"
 	defaultTranscriptModel = "gpt-4o-mini-transcribe"
 	defaultTTSModel        = "gpt-4o-mini-tts"
 	defaultTTSVoice        = "alloy"

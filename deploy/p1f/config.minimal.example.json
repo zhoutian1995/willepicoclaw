@@ -27,6 +27,7 @@
     "enabled": true,
     "poll_interval_millis": 1000,
     "greeting_cooldown_seconds": 300,
+    "greeting_text": "周老板你好，很高兴见到你。",
     "control_socket_path": "/var/run/picoclaw-p1f-control.sock",
     "voice": {
       "enabled": false,

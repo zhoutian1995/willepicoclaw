@@ -183,13 +183,30 @@ func TestNormalizeCompanionVoiceRuntimeDefaultsAndBounds(t *testing.T) {
 		voice.MaxFailureBackoffSeconds != 60 ||
 		voice.TTSModel != "gpt-4o-mini-tts" ||
 		voice.TTSVoice != "alloy" ||
-		voice.TTSTimeoutSeconds != 30 {
+		voice.TTSTimeoutSeconds != 30 ||
+		voice.WakePhrase != defaultWakePhrase {
 		t.Fatalf("voice runtime defaults=%+v", *voice)
 	}
 	voice.FailureBackoffSeconds = 30
 	voice.MaxFailureBackoffSeconds = 10
 	if err := normalizeCompanionVoiceConfig(cfg); err == nil {
 		t.Fatal("voice runtime accepted a maximum backoff below the initial delay")
+	}
+}
+
+func TestNormalizeCompanionGreetingDefaults(t *testing.T) {
+	cfg := &config{}
+	cfg.Companion.Enabled = true
+	cfg.Runtime.StateDir = "/tmp/p1f-state"
+	if err := normalizeCompanionConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Companion.GreetingText != defaultCompanionGreetingText {
+		t.Fatalf("greeting default=%q", cfg.Companion.GreetingText)
+	}
+	if cfg.Companion.PollIntervalMillis != 1000 ||
+		cfg.Companion.GreetingCooldownSeconds != 300 {
+		t.Fatalf("companion defaults=%+v", cfg.Companion)
 	}
 }
 

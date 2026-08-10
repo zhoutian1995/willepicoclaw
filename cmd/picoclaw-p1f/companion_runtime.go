@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type companionHardwareClient interface {
@@ -17,6 +19,8 @@ type companionHardwareClient interface {
 	VisionStatus(context.Context) (companionVisionStatus, error)
 	OwnerIdentify(context.Context) (companionOwnerIdentityResult, error)
 }
+
+const defaultCompanionGreetingText = "周老板你好，很高兴见到你。"
 
 var errCompanionActionsBlocked = errors.New("companion actions are blocked")
 
@@ -31,6 +35,8 @@ type companionRuntime struct {
 	nextActionID      uint64
 	activeActions     map[uint64]context.CancelFunc
 	nextObservationID uint64
+	greetingSpeaker   companionSpeaker
+	greetingText      string
 }
 
 func newCompanionRuntime(
@@ -72,6 +78,7 @@ func newCompanionRuntime(
 		machine: machine, store: store, hardware: hardware,
 		pollInterval: pollInterval, actionTimeout: actionTimeout, now: time.Now,
 		activeActions: make(map[uint64]context.CancelFunc),
+		greetingText:  defaultCompanionGreetingText,
 	}, nil
 }
 
@@ -84,6 +91,28 @@ func (r *companionRuntime) SetNetworkOnline(online bool) error {
 	defer r.mu.Unlock()
 	r.machine.SetNetworkOnline(r.now(), online)
 	return r.saveLocked()
+}
+
+func (r *companionRuntime) ConfigureSpokenGreeting(
+	speaker companionSpeaker, text string,
+) error {
+	if r == nil || r.machine == nil {
+		return errors.New("companion runtime is unavailable")
+	}
+	text = strings.TrimSpace(text)
+	if speaker != nil && (text == "" || !utf8.ValidString(text) ||
+		len(text) > maxSpeechTextBytes ||
+		utf8.RuneCountInString(text) > maxSpeechTextRunes) {
+		return errors.New("companion greeting text is invalid or too long")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.greetingSpeaker = speaker
+	if text == "" {
+		text = defaultCompanionGreetingText
+	}
+	r.greetingText = text
+	return nil
 }
 
 func (r *companionRuntime) VoiceWindowOpen() bool {
@@ -246,7 +275,37 @@ func (r *companionRuntime) performGreeting(ctx context.Context) error {
 		r.mu.Unlock()
 		return err
 	}
+	speaker := r.greetingSpeaker
+	greetingText := r.greetingText
 	r.mu.Unlock()
+
+	if speaker != nil && greetingText != "" {
+		speechCtx, finish, err := r.beginAction(ctx)
+		if errors.Is(err, errCompanionActionsBlocked) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		speechErr := speaker.Speak(speechCtx, greetingText)
+		finish()
+		if speechErr == nil {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if _, err := r.machine.MarkGreetingFinished(r.now()); err != nil {
+				return err
+			}
+			return r.saveLocked()
+		}
+		r.mu.Lock()
+		blocked := r.actionsBlockedLocked()
+		r.mu.Unlock()
+		if blocked && speechCtx.Err() != nil {
+			return nil
+		}
+		log.Printf("companion spoken greeting failed; falling back to cue: %v",
+			speechErr)
+	}
 
 	actionCtx, cancel := context.WithTimeout(ctx, r.actionTimeout)
 	messageID := fmt.Sprintf("companion-greeting-%d-%d",

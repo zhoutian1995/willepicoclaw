@@ -105,7 +105,11 @@ sequence. Each poll issues the internal-only `person-follow-bounded` hwsvc
 action, reads the resulting completed cold `vision.status`, and calls the exact
 `owner.identify` command only when one unambiguous person is present. The
 follow action is not model-selectable. A verified owner starts one arrival
-cycle and one local greeting; duplicate observations do not replay it. A
+cycle and one greeting; duplicate observations do not replay it. When
+`companion.voice` is configured, the greeting first uses the bounded Chinese
+TTS player and `greeting_text`. If synthesis or playback fails, it falls
+back to the low-volume local cue so owner arrival never waits indefinitely on
+the cloud. Without voice configuration, the cue remains the greeting. A
 verified visitor ends the owner cycle immediately, while no-face or uncertain
 results use a 10-second leave grace so a single dropped frame does not close
 the voice window or create a new arrival. The loop stores no photos, crops, or
@@ -122,6 +126,11 @@ through its context. Successful no-wake windows wait
 backoff from `failure_backoff_seconds` through
 `max_failure_backoff_seconds`. The one-shot flag remains available as a
 separate diagnostic path.
+
+The product default wake phrase is `你好小派`. The bundled C13 SDK
+help/call model still recognizes only `呼叫手机` and `救命救命`, so the
+example explicitly keeps `wake_phrase` set to `呼叫手机` as a diagnostic
+override until a matching `你好小派` KWS model is supplied.
 
 When companion mode is enabled, a local Unix control socket defaults to
 `/var/run/picoclaw-p1f-control.sock`. The installed binary can query or change
