@@ -22,6 +22,7 @@ const (
 	companionBehaviorStateFile       = "state.json"
 	maxCompanionBehaviorStateBytes   = 4096
 	maxCompanionBehaviorEventFuture  = 5 * time.Minute
+	companionOwnerLeaveGrace         = 10 * time.Second
 )
 
 type behaviorState string
@@ -36,6 +37,7 @@ const (
 	behaviorPrivacy      behaviorState = "privacy"
 	behaviorSleep        behaviorState = "sleep"
 	behaviorMute         behaviorState = "mute"
+	behaviorPaused       behaviorState = "paused"
 	behaviorOffline      behaviorState = "offline"
 	behaviorStopping     behaviorState = "stopping"
 	behaviorFault        behaviorState = "fault"
@@ -80,31 +82,33 @@ type behaviorDecision struct {
 }
 
 type companionBehaviorSnapshot struct {
-	Version                 int              `json:"version"`
-	DeviceID                string           `json:"device_id"`
-	HardwareGeneration      uint64           `json:"hardware_generation"`
-	LastEventID             uint64           `json:"last_event_id"`
-	LastMonotonicMillis     uint64           `json:"last_monotonic_millis"`
-	HardwareReady           bool             `json:"hardware_ready"`
-	NetworkOnline           bool             `json:"network_online"`
-	Privacy                 bool             `json:"privacy"`
-	Sleeping                bool             `json:"sleeping"`
-	Muted                   bool             `json:"muted"`
-	Faulted                 bool             `json:"faulted"`
-	Stopping                bool             `json:"stopping"`
-	OwnerPresent            bool             `json:"owner_present"`
-	PersonIdentity          behaviorIdentity `json:"person_identity"`
-	ArrivalCycle            uint64           `json:"arrival_cycle"`
-	HandledArrivalCycle     uint64           `json:"handled_arrival_cycle"`
-	GreetingPending         bool             `json:"greeting_pending"`
-	GreetingInProgress      bool             `json:"greeting_in_progress"`
-	ActiveState             behaviorState    `json:"active_state"`
-	CooldownUntilUnixMilli  int64            `json:"cooldown_until_unix_milli"`
-	LastVisionGeneration    uint64           `json:"last_vision_generation"`
-	LastVisionEventSequence uint64           `json:"last_vision_event_sequence"`
-	LastVisionFrameID       uint64           `json:"last_vision_frame_id"`
-	LastVisionPTSUS         uint64           `json:"last_vision_pts_us"`
-	LastVisionDigest        string           `json:"last_vision_digest"`
+	Version                    int              `json:"version"`
+	DeviceID                   string           `json:"device_id"`
+	HardwareGeneration         uint64           `json:"hardware_generation"`
+	LastEventID                uint64           `json:"last_event_id"`
+	LastMonotonicMillis        uint64           `json:"last_monotonic_millis"`
+	HardwareReady              bool             `json:"hardware_ready"`
+	NetworkOnline              bool             `json:"network_online"`
+	Privacy                    bool             `json:"privacy"`
+	Sleeping                   bool             `json:"sleeping"`
+	Muted                      bool             `json:"muted"`
+	Paused                     bool             `json:"paused,omitempty"`
+	Faulted                    bool             `json:"faulted"`
+	Stopping                   bool             `json:"stopping"`
+	OwnerPresent               bool             `json:"owner_present"`
+	PersonIdentity             behaviorIdentity `json:"person_identity"`
+	OwnerMissingSinceUnixMilli int64            `json:"owner_missing_since_unix_milli,omitempty"`
+	ArrivalCycle               uint64           `json:"arrival_cycle"`
+	HandledArrivalCycle        uint64           `json:"handled_arrival_cycle"`
+	GreetingPending            bool             `json:"greeting_pending"`
+	GreetingInProgress         bool             `json:"greeting_in_progress"`
+	ActiveState                behaviorState    `json:"active_state"`
+	CooldownUntilUnixMilli     int64            `json:"cooldown_until_unix_milli"`
+	LastVisionGeneration       uint64           `json:"last_vision_generation"`
+	LastVisionEventSequence    uint64           `json:"last_vision_event_sequence"`
+	LastVisionFrameID          uint64           `json:"last_vision_frame_id"`
+	LastVisionPTSUS            uint64           `json:"last_vision_pts_us"`
+	LastVisionDigest           string           `json:"last_vision_digest"`
 }
 
 type companionBehaviorMachine struct {
@@ -116,7 +120,8 @@ func validBehaviorState(state behaviorState) bool {
 	switch state {
 	case behaviorBooting, behaviorIdle, behaviorOwnerArrival,
 		behaviorGreeting, behaviorWaitingWake, behaviorCooldown,
-		behaviorPrivacy, behaviorSleep, behaviorMute, behaviorOffline,
+		behaviorPrivacy, behaviorSleep, behaviorMute, behaviorPaused,
+		behaviorOffline,
 		behaviorStopping, behaviorFault:
 		return true
 	default:
@@ -213,6 +218,12 @@ func validateCompanionBehaviorSnapshot(snapshot companionBehaviorSnapshot) error
 	if snapshot.OwnerPresent != (snapshot.PersonIdentity == behaviorIdentityOwner) {
 		return errors.New("behavior snapshot owner presence and identity disagree")
 	}
+	if snapshot.OwnerMissingSinceUnixMilli < 0 {
+		return errors.New("behavior snapshot owner missing timestamp is invalid")
+	}
+	if !snapshot.OwnerPresent && snapshot.OwnerMissingSinceUnixMilli != 0 {
+		return errors.New("behavior snapshot has an owner missing timestamp without an owner")
+	}
 	if snapshot.LastVisionGeneration == 0 {
 		if snapshot.LastVisionEventSequence != 0 || snapshot.LastVisionFrameID != 0 ||
 			snapshot.LastVisionPTSUS != 0 || snapshot.LastVisionDigest != "" {
@@ -234,7 +245,7 @@ func validateCompanionBehaviorSnapshot(snapshot companionBehaviorSnapshot) error
 		return errors.New("behavior snapshot greeting is not bound to the current owner cycle")
 	}
 	if (snapshot.Privacy || snapshot.Sleeping || snapshot.Muted ||
-		snapshot.Faulted || snapshot.Stopping) &&
+		snapshot.Paused || snapshot.Faulted || snapshot.Stopping) &&
 		(snapshot.GreetingPending || snapshot.GreetingInProgress) {
 		return errors.New("behavior snapshot has a greeting under a blocking state")
 	}
@@ -255,6 +266,8 @@ func (m *companionBehaviorMachine) visibleState(now time.Time) behaviorState {
 		return behaviorPrivacy
 	case m.snapshot.Sleeping:
 		return behaviorSleep
+	case m.snapshot.Paused:
+		return behaviorPaused
 	case m.snapshot.Muted:
 		return behaviorMute
 	case !m.snapshot.HardwareReady:
@@ -328,6 +341,7 @@ func (m *companionBehaviorMachine) ApplyHardwareEvent(
 		if newGeneration {
 			m.snapshot.OwnerPresent = false
 			m.snapshot.PersonIdentity = behaviorIdentityNone
+			m.snapshot.OwnerMissingSinceUnixMilli = 0
 			m.snapshot.LastVisionGeneration = 0
 			m.snapshot.LastVisionEventSequence = 0
 			m.snapshot.LastVisionFrameID = 0
@@ -353,6 +367,7 @@ func (m *companionBehaviorMachine) ApplyHardwareEvent(
 		newArrival := !m.snapshot.OwnerPresent
 		m.snapshot.OwnerPresent = true
 		m.snapshot.PersonIdentity = behaviorIdentityOwner
+		m.snapshot.OwnerMissingSinceUnixMilli = 0
 		if newArrival {
 			if m.snapshot.ArrivalCycle == ^uint64(0) {
 				return behaviorDecision{}, errors.New("arrival cycle counter is exhausted")
@@ -360,7 +375,8 @@ func (m *companionBehaviorMachine) ApplyHardwareEvent(
 			m.snapshot.ArrivalCycle++
 			m.snapshot.HandledArrivalCycle = m.snapshot.ArrivalCycle
 			blocked := m.snapshot.Privacy || m.snapshot.Sleeping ||
-				m.snapshot.Muted || m.snapshot.Faulted || m.snapshot.Stopping ||
+				m.snapshot.Muted || m.snapshot.Paused || m.snapshot.Faulted ||
+				m.snapshot.Stopping ||
 				now.UnixMilli() < m.snapshot.CooldownUntilUnixMilli
 			if !blocked {
 				m.snapshot.GreetingPending = true
@@ -379,6 +395,7 @@ func (m *companionBehaviorMachine) ApplyHardwareEvent(
 		}
 		m.snapshot.OwnerPresent = false
 		m.snapshot.PersonIdentity = behaviorIdentityNone
+		m.snapshot.OwnerMissingSinceUnixMilli = 0
 		m.snapshot.GreetingPending = false
 		m.snapshot.GreetingInProgress = false
 		m.snapshot.ActiveState = behaviorIdle
@@ -451,12 +468,18 @@ func (m *companionBehaviorMachine) SetMuted(
 	return m.setBlockingMode(now, &m.snapshot.Muted, enabled, behaviorMute)
 }
 
+func (m *companionBehaviorMachine) SetPaused(
+	now time.Time, enabled bool,
+) behaviorDecision {
+	return m.setBlockingMode(now, &m.snapshot.Paused, enabled, behaviorPaused)
+}
+
 func (m *companionBehaviorMachine) MarkGreetingStarted(
 	now time.Time,
 ) (behaviorDecision, error) {
 	if !m.snapshot.GreetingPending || !m.snapshot.OwnerPresent ||
 		m.snapshot.Privacy || m.snapshot.Sleeping || m.snapshot.Muted ||
-		m.snapshot.Faulted || m.snapshot.Stopping {
+		m.snapshot.Paused || m.snapshot.Faulted || m.snapshot.Stopping {
 		return behaviorDecision{}, errors.New("greeting cannot start in the current state")
 	}
 	m.snapshot.GreetingPending = false

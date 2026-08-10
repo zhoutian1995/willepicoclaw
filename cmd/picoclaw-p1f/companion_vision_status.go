@@ -277,6 +277,7 @@ func (m *companionBehaviorMachine) ApplyVisionStatus(
 		newArrival := !m.snapshot.OwnerPresent
 		m.snapshot.OwnerPresent = true
 		m.snapshot.PersonIdentity = behaviorIdentityOwner
+		m.snapshot.OwnerMissingSinceUnixMilli = 0
 		if newArrival {
 			if m.snapshot.ArrivalCycle == ^uint64(0) {
 				return behaviorDecision{}, errors.New("arrival cycle counter is exhausted")
@@ -284,7 +285,8 @@ func (m *companionBehaviorMachine) ApplyVisionStatus(
 			m.snapshot.ArrivalCycle++
 			m.snapshot.HandledArrivalCycle = m.snapshot.ArrivalCycle
 			blocked := m.snapshot.Privacy || m.snapshot.Sleeping ||
-				m.snapshot.Muted || m.snapshot.Faulted || m.snapshot.Stopping ||
+				m.snapshot.Muted || m.snapshot.Paused || m.snapshot.Faulted ||
+				m.snapshot.Stopping ||
 				now.UnixMilli() < m.snapshot.CooldownUntilUnixMilli
 			if !blocked {
 				m.snapshot.GreetingPending = true
@@ -296,11 +298,29 @@ func (m *companionBehaviorMachine) ApplyVisionStatus(
 			}
 		}
 	} else if status.IdentityState != "" && m.snapshot.OwnerPresent {
-		m.snapshot.OwnerPresent = false
-		m.snapshot.PersonIdentity = identity
-		m.snapshot.GreetingPending = false
-		m.snapshot.GreetingInProgress = false
-		m.snapshot.ActiveState = behaviorIdle
+		if identity == behaviorIdentityVisitor {
+			m.snapshot.OwnerPresent = false
+			m.snapshot.PersonIdentity = identity
+			m.snapshot.OwnerMissingSinceUnixMilli = 0
+			m.snapshot.GreetingPending = false
+			m.snapshot.GreetingInProgress = false
+			m.snapshot.ActiveState = behaviorIdle
+		} else {
+			if m.snapshot.OwnerMissingSinceUnixMilli == 0 {
+				m.snapshot.OwnerMissingSinceUnixMilli = now.UnixMilli()
+			}
+			missingSince := time.UnixMilli(m.snapshot.OwnerMissingSinceUnixMilli)
+			if now.Sub(missingSince) >= companionOwnerLeaveGrace {
+				m.snapshot.OwnerPresent = false
+				m.snapshot.PersonIdentity = identity
+				m.snapshot.OwnerMissingSinceUnixMilli = 0
+				m.snapshot.GreetingPending = false
+				m.snapshot.GreetingInProgress = false
+				m.snapshot.ActiveState = behaviorIdle
+			} else {
+				return m.decision(now, "owner-missing-grace"), nil
+			}
+		}
 	} else if !m.snapshot.OwnerPresent {
 		m.snapshot.PersonIdentity = identity
 	}

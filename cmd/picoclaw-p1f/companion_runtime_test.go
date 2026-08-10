@@ -6,17 +6,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type fakeCompanionHardware struct {
-	status      companionVisionStatus
-	visionCalls int
-	actionCalls int
-	action      string
-	result      hardwareActionResult
-	err         error
+	status        companionVisionStatus
+	visionCalls   int
+	identityCalls int
+	followCalls   int
+	actionCalls   int
+	action        string
+	result        hardwareActionResult
+	identity      companionOwnerIdentityResult
+	err           error
+	identityErr   error
 }
 
 func (f *fakeCompanionHardware) VisionStatus(context.Context) (companionVisionStatus, error) {
@@ -27,12 +32,66 @@ func (f *fakeCompanionHardware) VisionStatus(context.Context) (companionVisionSt
 func (f *fakeCompanionHardware) DoAction(
 	_ context.Context, messageID, action string,
 ) (hardwareActionResult, error) {
-	f.actionCalls++
-	f.action = action
 	if messageID == "" {
 		return hardwareActionResult{}, fmt.Errorf("message ID is empty")
 	}
+	if action == "person-follow-bounded" {
+		f.followCalls++
+		return hardwareActionResult{
+			Status: "completed", Reason: "ok", Action: action,
+		}, f.err
+	}
+	f.actionCalls++
+	f.action = action
 	return f.result, f.err
+}
+
+func (f *fakeCompanionHardware) OwnerIdentify(
+	context.Context,
+) (companionOwnerIdentityResult, error) {
+	f.identityCalls++
+	if f.identityErr != nil {
+		return companionOwnerIdentityResult{}, f.identityErr
+	}
+	if f.identity.Outcome != "" {
+		return f.identity, nil
+	}
+	outcome := f.status.IdentityState
+	if outcome == "" {
+		outcome = "uncertain"
+	}
+	return companionOwnerIdentityResult{
+		OK: true, Service: "p1f-hwsvc", ProtocolVersion: actionProtocolVersion,
+		Outcome: outcome, SimilarityMilli: f.status.IdentitySimilarityMilli,
+		Frames: 16, FaceFrames: 16, ValidFeatures: 16, State: "cold",
+		Generation: f.status.Generation,
+	}, nil
+}
+
+type blockingCompanionHardware struct {
+	started chan struct{}
+	calls   atomic.Int32
+}
+
+func (f *blockingCompanionHardware) VisionStatus(
+	context.Context,
+) (companionVisionStatus, error) {
+	return companionVisionStatus{}, errors.New("vision status is not used")
+}
+
+func (f *blockingCompanionHardware) DoAction(
+	ctx context.Context, _, _ string,
+) (hardwareActionResult, error) {
+	f.calls.Add(1)
+	close(f.started)
+	<-ctx.Done()
+	return hardwareActionResult{}, ctx.Err()
+}
+
+func (f *blockingCompanionHardware) OwnerIdentify(
+	context.Context,
+) (companionOwnerIdentityResult, error) {
+	return companionOwnerIdentityResult{}, errors.New("owner identity is not used")
 }
 
 func runtimeVisionStatus(identity string, generation, pts uint64) companionVisionStatus {
@@ -86,8 +145,11 @@ func TestCompanionRuntimeGreetsVerifiedOwnerOnce(t *testing.T) {
 	if err := runtime.pollOnce(context.Background()); err != nil {
 		t.Fatalf("first poll: %v", err)
 	}
-	if hardware.actionCalls != 1 || hardware.action != "play-cue" {
-		t.Fatalf("actions=%d action=%q", hardware.actionCalls, hardware.action)
+	if hardware.followCalls != 1 || hardware.identityCalls != 1 ||
+		hardware.actionCalls != 1 || hardware.action != "play-cue" {
+		t.Fatalf("follow=%d identity=%d actions=%d action=%q",
+			hardware.followCalls, hardware.identityCalls,
+			hardware.actionCalls, hardware.action)
 	}
 	if snapshot := runtime.machine.Snapshot(); !snapshot.OwnerPresent ||
 		snapshot.GreetingPending || snapshot.GreetingInProgress ||
@@ -97,8 +159,10 @@ func TestCompanionRuntimeGreetsVerifiedOwnerOnce(t *testing.T) {
 	if err := runtime.pollOnce(context.Background()); err != nil {
 		t.Fatalf("duplicate poll: %v", err)
 	}
-	if hardware.actionCalls != 1 {
-		t.Fatalf("duplicate status replayed greeting: %d", hardware.actionCalls)
+	if hardware.actionCalls != 1 || hardware.followCalls != 2 ||
+		hardware.identityCalls != 2 {
+		t.Fatalf("duplicate poll actions=%d follow=%d identity=%d",
+			hardware.actionCalls, hardware.followCalls, hardware.identityCalls)
 	}
 }
 
@@ -111,8 +175,10 @@ func TestCompanionRuntimeDoesNotGreetVisitor(t *testing.T) {
 	if err := runtime.pollOnce(context.Background()); err != nil {
 		t.Fatalf("poll: %v", err)
 	}
-	if hardware.actionCalls != 0 {
-		t.Fatalf("visitor triggered %d actions", hardware.actionCalls)
+	if hardware.actionCalls != 0 || hardware.followCalls != 1 ||
+		hardware.identityCalls != 1 {
+		t.Fatalf("visitor actions=%d follow=%d identity=%d",
+			hardware.actionCalls, hardware.followCalls, hardware.identityCalls)
 	}
 	if snapshot := runtime.machine.Snapshot(); snapshot.OwnerPresent ||
 		snapshot.PersonIdentity != behaviorIdentityVisitor {
@@ -133,6 +199,167 @@ func TestCompanionRuntimeGreetingFailureEntersCooldown(t *testing.T) {
 		snapshot.GreetingInProgress || snapshot.ActiveState != behaviorIdle ||
 		snapshot.CooldownUntilUnixMilli == 0 {
 		t.Fatalf("failure snapshot = %+v", snapshot)
+	}
+}
+
+func TestCompanionRuntimeMutePauseAndResumePersist(t *testing.T) {
+	stateDir := t.TempDir()
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("visitor", 1, 1_000_000),
+		result: hardwareActionResult{Status: "completed", Action: "play-cue"},
+	}
+	runtime, err := newCompanionRuntime(
+		stateDir, behaviorTestDeviceID, hardware,
+		time.Second, 5*time.Minute, time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(2_000_000_000, 0)
+	runtime.now = func() time.Time { return now }
+	if err := runtime.SetMuted(true); err != nil {
+		t.Fatal(err)
+	}
+	if status := runtime.ControlStatus(); !status.Muted || status.Paused ||
+		status.State != behaviorMute || status.VoiceWindow {
+		t.Fatalf("muted status = %+v", status)
+	}
+	if err := runtime.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if status := runtime.ControlStatus(); !status.Muted || !status.Paused ||
+		status.State != behaviorPaused || status.VoiceWindow {
+		t.Fatalf("paused status = %+v", status)
+	}
+
+	restored, err := newCompanionRuntime(
+		stateDir, behaviorTestDeviceID, hardware,
+		time.Second, 5*time.Minute, time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored.now = func() time.Time { return now }
+	if status := restored.ControlStatus(); !status.Muted || !status.Paused ||
+		status.State != behaviorPaused {
+		t.Fatalf("restored control status = %+v", status)
+	}
+	if _, err := restored.DoAction(
+		context.Background(), "restored-paused-action", "nod",
+	); !errors.Is(err, errCompanionActionsBlocked) {
+		t.Fatalf("restored paused action error=%v", err)
+	}
+	if hardware.actionCalls != 0 {
+		t.Fatalf("restored pause reached hardware %d times", hardware.actionCalls)
+	}
+	if err := restored.SetMuted(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	if status := restored.ControlStatus(); status.Muted || status.Paused ||
+		status.State != behaviorBooting {
+		t.Fatalf("resumed control status = %+v", status)
+	}
+}
+
+func TestCompanionRuntimePauseBlocksQueuedGreetingBeforeAction(t *testing.T) {
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("owner", 1, 1_000_000),
+		result: hardwareActionResult{Status: "completed", Action: "play-cue"},
+	}
+	runtime := newTestCompanionRuntime(t, hardware)
+	runtime.mu.Lock()
+	decision, err := runtime.machine.ApplyVisionStatus(runtime.now(), hardware.status)
+	if err == nil {
+		err = runtime.saveLocked()
+	}
+	runtime.mu.Unlock()
+	if err != nil || !decision.GreetingRequested {
+		t.Fatalf("queued greeting decision=%+v err=%v", decision, err)
+	}
+	if err := runtime.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.performGreeting(context.Background()); err != nil {
+		t.Fatalf("paused queued greeting returned an error: %v", err)
+	}
+	if hardware.actionCalls != 0 {
+		t.Fatalf("paused queued greeting issued %d actions", hardware.actionCalls)
+	}
+}
+
+func TestCompanionRuntimePauseBlocksActionsAndResumeAllowsOnlyNewAction(t *testing.T) {
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("visitor", 1, 1_000_000),
+		result: hardwareActionResult{Status: "completed", Action: "nod"},
+	}
+	runtime := newTestCompanionRuntime(t, hardware)
+	if err := runtime.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.ActionsAllowed() {
+		t.Fatal("actions remained allowed while paused")
+	}
+	if _, err := runtime.DoAction(
+		context.Background(), "paused-action", "nod",
+	); !errors.Is(err, errCompanionActionsBlocked) {
+		t.Fatalf("paused action error=%v", err)
+	}
+	if hardware.actionCalls != 0 {
+		t.Fatalf("paused action reached hardware %d times", hardware.actionCalls)
+	}
+	if err := runtime.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.ActionsAllowed() {
+		t.Fatal("new actions remained blocked after resume")
+	}
+	if _, err := runtime.DoAction(
+		context.Background(), "new-action-after-resume", "nod",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if hardware.actionCalls != 1 {
+		t.Fatalf("resume action calls=%d, want 1", hardware.actionCalls)
+	}
+}
+
+func TestCompanionRuntimePauseCancelsInFlightAction(t *testing.T) {
+	hardware := &blockingCompanionHardware{started: make(chan struct{})}
+	runtime, err := newCompanionRuntime(
+		t.TempDir(), behaviorTestDeviceID, hardware,
+		time.Second, 5*time.Minute, time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, actionErr := runtime.DoAction(
+			context.Background(), "in-flight-action", "look-left-small",
+		)
+		result <- actionErr
+	}()
+	select {
+	case <-hardware.started:
+	case <-time.After(time.Second):
+		t.Fatal("action did not reach the in-flight state")
+	}
+	if err := runtime.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, errCompanionActionsBlocked) {
+			t.Fatalf("in-flight action error=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pause did not cancel the in-flight action")
+	}
+	if hardware.calls.Load() != 1 {
+		t.Fatalf("in-flight hardware calls=%d", hardware.calls.Load())
 	}
 }
 

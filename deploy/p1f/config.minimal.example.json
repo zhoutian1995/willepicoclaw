@@ -27,6 +27,7 @@
     "enabled": true,
     "poll_interval_millis": 1000,
     "greeting_cooldown_seconds": 300,
+    "control_socket_path": "/var/run/picoclaw-p1f-control.sock",
     "voice": {
       "enabled": false,
       "cue_binary": "/tmp/p1f-audio-c13-probe",

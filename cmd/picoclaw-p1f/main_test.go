@@ -2707,6 +2707,81 @@ func TestUncertainActionIsDurableAndNeverAutomaticallyRetried(t *testing.T) {
 	}
 }
 
+func TestPausedDurableActionIsSuppressedAndNeverReplayedAfterResume(t *testing.T) {
+	stateDir := t.TempDir()
+	outbox, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := testRoutedMessage("paused-durable-action", "move")
+	if _, _, err := outbox.persistReceived(message); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.markActionIntent(message.messageID, "look-left-small"); err != nil {
+		t.Fatal(err)
+	}
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("visitor", 1, 1_000_000),
+		result: hardwareActionResult{
+			OK: true, Service: "p1f-hwsvc",
+			ActionProtocolVersion: actionProtocolVersion,
+			Status:                "completed",
+			Reason:                "ok",
+		},
+	}
+	companion, err := newCompanionRuntime(
+		t.TempDir(), behaviorTestDeviceID, hardware,
+		time.Second, 5*time.Minute, time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := companion.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	failingSend := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest, Header: make(http.Header), Request: req,
+			Body: io.NopCloser(strings.NewReader(`{"code":1,"msg":"retry later"}`)),
+		}, nil
+	})
+	first := newOutboxTestService(t, outbox, nil, failingSend)
+	first.hwsvc = hardware
+	first.companion = companion
+	if err := first.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, first)
+	entry, err := outbox.load(message.messageID)
+	if err != nil || entry.State != outboxAnswered || entry.Action == nil ||
+		entry.Action.State != durableActionSuppressed || entry.PersistHistory {
+		t.Fatalf("suppressed entry=%+v err=%v", entry, err)
+	}
+	if hardware.actionCalls != 0 {
+		t.Fatalf("paused durable intent reached hardware %d times", hardware.actionCalls)
+	}
+	if err := companion.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := newDiskOutbox(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := newOutboxTestService(t, reopened, nil, nil)
+	second.hwsvc = hardware
+	second.companion = companion
+	if err := second.recoverOutbox(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	shutdownOutboxService(t, second)
+	if hardware.actionCalls != 0 {
+		t.Fatalf("resume replayed suppressed action %d times", hardware.actionCalls)
+	}
+	if count, _ := reopened.stats(); count != 0 {
+		t.Fatalf("suppressed action left %d active outbox entries", count)
+	}
+}
+
 func TestRecoverReceivedOutboxMessage(t *testing.T) {
 	stateDir := t.TempDir()
 	outbox, err := newDiskOutbox(stateDir)
@@ -4143,4 +4218,18 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.String()
+}
+
+func TestPersonFollowBoundedIsInternalOnly(t *testing.T) {
+	if !allowedHardwareAction("person-follow-bounded") {
+		t.Fatal("internal person follow action is not allowlisted")
+	}
+	if allowedSemanticAction("person-follow-bounded") {
+		t.Fatal("person follow action became model-selectable")
+	}
+	if _, directive, err := parseActionDirective(
+		"P1F_ACTION:person-follow-bounded",
+	); !directive || err == nil {
+		t.Fatalf("model directive directive=%v err=%v", directive, err)
+	}
 }

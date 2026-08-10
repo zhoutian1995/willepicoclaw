@@ -100,17 +100,45 @@ transcription or the chat model. Live positive wake/transcription acceptance
 remains a later human-assisted board check; host tests cover the complete
 positive cloud turn.
 
+The normal companion observation loop now owns the complete local visual
+sequence. Each poll issues the internal-only `person-follow-bounded` hwsvc
+action, reads the resulting completed cold `vision.status`, and calls the exact
+`owner.identify` command only when one unambiguous person is present. The
+follow action is not model-selectable. A verified owner starts one arrival
+cycle and one local greeting; duplicate observations do not replay it. A
+verified visitor ends the owner cycle immediately, while no-face or uncertain
+results use a 10-second leave grace so a single dropped frame does not close
+the voice window or create a new arrival. The loop stores no photos, crops, or
+continuous video.
+
 When both `companion` and `companion.voice` are enabled, the normal service
 starts a bounded voice runtime. It opens a capture window only after a verified
 owner has been greeted and the behavior state is `waiting-wake` with the
-network online. Visitor, uncertain, offline, muted, sleeping, fault, and
-stopping states keep the runtime dormant. Owner departure, network loss, or
+network online. Visitor, uncertain, offline, muted, manually paused, fault,
+and stopping states keep the runtime dormant. Owner departure, network loss, or
 shutdown cancels an active capture, KWS, transcription, or model request
 through its context. Successful no-wake windows wait
 `listen_interval_seconds` before trying again. Failures use exponential
 backoff from `failure_backoff_seconds` through
 `max_failure_backoff_seconds`. The one-shot flag remains available as a
 separate diagnostic path.
+
+When companion mode is enabled, a local Unix control socket defaults to
+`/var/run/picoclaw-p1f-control.sock`. The installed binary can query or change
+the self-use desktop-pet state without cloud access:
+
+```text
+picoclaw-p1f -companion-control status
+picoclaw-p1f -companion-control mute
+picoclaw-p1f -companion-control unmute
+picoclaw-p1f -companion-control pause
+picoclaw-p1f -companion-control resume
+```
+
+`mute` closes greeting and voice windows while leaving local vision running.
+`pause` also persists the paused state and sends `stop-all` to the hardware
+service so active audio or motion is stopped. `resume` allows later work again;
+there is no user-facing sleep mode.
 
 It intentionally excludes the general PicoClaw gateway, other channels, media,
 tools, skills, MCP, cron, SQLite, long-term memory, and self-update.

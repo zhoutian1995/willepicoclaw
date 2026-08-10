@@ -473,9 +473,10 @@ type config struct {
 		ActionTimeoutMillis int    `json:"action_timeout_millis"`
 	} `json:"hardware"`
 	Companion struct {
-		Enabled                 bool `json:"enabled"`
-		PollIntervalMillis      int  `json:"poll_interval_millis"`
-		GreetingCooldownSeconds int  `json:"greeting_cooldown_seconds"`
+		Enabled                 bool   `json:"enabled"`
+		PollIntervalMillis      int    `json:"poll_interval_millis"`
+		GreetingCooldownSeconds int    `json:"greeting_cooldown_seconds"`
+		ControlSocketPath       string `json:"control_socket_path"`
 		Voice                   struct {
 			Enabled                  bool   `json:"enabled"`
 			CueBinary                string `json:"cue_binary"`
@@ -542,6 +543,15 @@ func normalizeCompanionConfig(cfg *config) error {
 	if cfg.Companion.GreetingCooldownSeconds < 1 ||
 		cfg.Companion.GreetingCooldownSeconds > 86400 {
 		return errors.New("companion greeting_cooldown_seconds must be between 1 and 86400")
+	}
+	if cfg.Companion.ControlSocketPath == "" {
+		cfg.Companion.ControlSocketPath = defaultCompanionControlSocket
+	}
+	if err := validateCanonicalAbsolutePath(cfg.Companion.ControlSocketPath); err != nil {
+		return fmt.Errorf("invalid companion control_socket_path: %w", err)
+	}
+	if len(cfg.Companion.ControlSocketPath) >= 104 {
+		return errors.New("companion control_socket_path is too long")
 	}
 	if err := normalizeCompanionVoiceConfig(cfg); err != nil {
 		return err
@@ -1401,6 +1411,10 @@ func allowedSemanticAction(action string) bool {
 	}
 }
 
+func allowedHardwareAction(action string) bool {
+	return allowedSemanticAction(action) || action == "person-follow-bounded"
+}
+
 func parseActionDirective(value string) (string, bool, error) {
 	trimmed := strings.TrimSpace(value)
 	if !strings.HasPrefix(trimmed, actionDirectivePrefix) {
@@ -1447,9 +1461,10 @@ type hardwareActionResult struct {
 type durableActionState string
 
 const (
-	durableActionIntent    durableActionState = "intent"
-	durableActionResult    durableActionState = "result"
-	durableActionUncertain durableActionState = "uncertain"
+	durableActionIntent     durableActionState = "intent"
+	durableActionResult     durableActionState = "result"
+	durableActionUncertain  durableActionState = "uncertain"
+	durableActionSuppressed durableActionState = "suppressed"
 )
 
 type durableAction struct {
@@ -1590,7 +1605,7 @@ func (c *unixHardwareActionClient) DoAction(
 	if messageID == "" {
 		return hardwareActionResult{}, errors.New("hardware action requires a message ID")
 	}
-	if !allowedSemanticAction(action) {
+	if !allowedHardwareAction(action) {
 		return hardwareActionResult{}, errors.New("hardware action is not allowlisted")
 	}
 	requestID := hardwareActionRequestID(messageID)
@@ -1669,6 +1684,7 @@ type service struct {
 	companion    *companionRuntime
 	voice        *companionVoicePipeline
 	voiceRuntime *companionVoiceRuntime
+	control      *companionControlServer
 }
 
 func disabledReplyFor(userText string) string {
@@ -1727,6 +1743,13 @@ func renderHardwareActionResult(result hardwareActionResult) string {
 	return "硬件动作执行失败，设备已尽量回到安全状态。"
 }
 
+func (s *service) actionClient() hardwareActionClient {
+	if s.companion != nil {
+		return s.companion
+	}
+	return s.hwsvc
+}
+
 func (s *service) resolveModelReply(
 	ctx context.Context, messageID, modelReply string,
 ) string {
@@ -1738,11 +1761,15 @@ func (s *service) resolveModelReply(
 	if !directive {
 		return modelReply
 	}
-	if s.hwsvc == nil {
+	client := s.actionClient()
+	if client == nil {
 		return "硬件服务暂时不可用，动作没有执行。"
 	}
-	result, err := s.hwsvc.DoAction(ctx, messageID, action)
+	result, err := client.DoAction(ctx, messageID, action)
 	if err != nil {
+		if errors.Is(err, errCompanionActionsBlocked) {
+			return "桌宠当前已暂停或停止，动作没有执行；恢复后也不会补做。"
+		}
 		log.Printf("hardware action failed before a bound result: %v", err)
 		return "硬件服务暂时不可用，动作没有执行。"
 	}
@@ -2713,6 +2740,10 @@ func validateDurableAction(messageID string, action *durableAction) error {
 		if action.Result != nil {
 			return errors.New("uncertain outbox action contains a result")
 		}
+	case durableActionSuppressed:
+		if action.Result != nil {
+			return errors.New("suppressed outbox action contains a result")
+		}
 	default:
 		return fmt.Errorf("unknown durable action state %q", action.State)
 	}
@@ -2800,9 +2831,9 @@ func validateOutboxEntry(entry outboxEntry) error {
 				if !entry.PersistHistory {
 					return errors.New("answered action result lost model-success binding")
 				}
-			case durableActionUncertain:
+			case durableActionUncertain, durableActionSuppressed:
 				if entry.PersistHistory {
-					return errors.New("uncertain action must not enter model history")
+					return errors.New("unfinished action must not enter model history")
 				}
 			default:
 				return errors.New("answered outbox entry contains unfinished action")
@@ -3494,6 +3525,38 @@ func (o *diskOutbox) markActionUncertain(messageID, answer string) (outboxEntry,
 	return entry, nil
 }
 
+func (o *diskOutbox) markActionSuppressed(messageID, answer string) (outboxEntry, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	record, exists := o.records[messageID]
+	if !exists {
+		return outboxEntry{}, fmt.Errorf("outbox message %q is missing", messageID)
+	}
+	entry, _, err := o.loadFileLocked(record.fileName)
+	if err != nil {
+		return outboxEntry{}, err
+	}
+	if entry.State == outboxAnswered && entry.Action != nil &&
+		entry.Action.State == durableActionSuppressed {
+		if !bytes.Equal(entry.Answer, []byte(answer)) || entry.PersistHistory {
+			return outboxEntry{}, fmt.Errorf("suppressed outbox action %q changed", messageID)
+		}
+		return entry, nil
+	}
+	if entry.State != outboxReceived || entry.Action == nil ||
+		entry.Action.State != durableActionIntent {
+		return outboxEntry{}, fmt.Errorf("outbox action %q cannot be suppressed", messageID)
+	}
+	entry.State = outboxAnswered
+	entry.Action.State = durableActionSuppressed
+	entry.Answer = []byte(answer)
+	entry.PersistHistory = false
+	if err := o.writeEntryLocked(entry); err != nil {
+		return outboxEntry{}, err
+	}
+	return entry, nil
+}
+
 func (o *diskOutbox) markACK(messageID, replyUUID string, status p1fws.ACKStatus) (bool, error) {
 	if replyUUID != messageUUID(messageID) || !validACKStatus(status) {
 		return false, errors.New("invalid outbox ACK binding")
@@ -3987,16 +4050,20 @@ func (s *service) processOutboxEntry(
 
 	if entry.State == outboxReceived && entry.Action != nil {
 		if entry.Action.State == durableActionIntent {
-			if s.hwsvc == nil {
+			client := s.actionClient()
+			if client == nil {
 				entry, err = s.outbox.markActionUncertain(messageID,
 					"硬件服务暂时不可用，动作结果未知；为避免重复动作，设备不会自动重试。")
 			} else {
 				actionCtx, actionCancel := context.WithTimeout(
 					root, time.Duration(s.cfg.Hardware.ActionTimeoutMillis)*time.Millisecond)
 				var result hardwareActionResult
-				result, err = s.hwsvc.DoAction(actionCtx, messageID, entry.Action.Action)
+				result, err = client.DoAction(actionCtx, messageID, entry.Action.Action)
 				actionCancel()
-				if err == nil {
+				if errors.Is(err, errCompanionActionsBlocked) {
+					entry, err = s.outbox.markActionSuppressed(messageID,
+						"桌宠当前已暂停或停止，动作没有执行；恢复后也不会补做。")
+				} else if err == nil {
 					entry, err = s.outbox.markActionResult(messageID, result)
 				} else if root.Err() != nil {
 					log.Printf("hardware action canceled with durable intent: %v", err)
@@ -4298,6 +4365,18 @@ func newService(cfg *config) (*service, error) {
 			}
 		}
 	}
+	if svc.companion != nil {
+		stopper, ok := svc.hwsvc.(companionControlStopper)
+		if !ok {
+			return nil, errors.New("hardware client does not support companion pause")
+		}
+		svc.control, err = newCompanionControlServer(
+			cfg.Companion.ControlSocketPath, svc.companion, stopper,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("initialize companion control: %w", err)
+		}
+	}
 	return svc, nil
 }
 
@@ -4412,6 +4491,18 @@ func runService(
 	} else {
 		close(companionDone)
 	}
+	controlDone := make(chan struct{})
+	if svc.control != nil {
+		go func() {
+			defer close(controlDone)
+			if err := svc.control.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("companion control stopped: %v", err)
+				cancel()
+			}
+		}()
+	} else {
+		close(controlDone)
+	}
 	voiceDone := make(chan struct{})
 	if svc.voiceRuntime != nil {
 		go func() {
@@ -4424,6 +4515,7 @@ func runService(
 	defer func() {
 		cancel()
 		<-voiceDone
+		<-controlDone
 		<-companionDone
 	}()
 
@@ -4554,9 +4646,30 @@ func main() {
 	showVersion := flag.Bool("version", false, "print version")
 	voiceOnce := flag.Bool("companion-voice-once", false,
 		"run one local wake, transcription, and cloud reply turn")
+	controlCommand := flag.String("companion-control", "",
+		"run status, mute, unmute, pause, or resume against the local companion")
+	controlSocket := flag.String("companion-control-socket",
+		defaultCompanionControlSocket, "local companion control socket")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
+		return
+	}
+	if *controlCommand != "" {
+		response, err := sendCompanionControlCommand(
+			*controlSocket, strings.TrimSpace(*controlCommand),
+		)
+		if err != nil {
+			log.Fatalf("companion control: %v", err)
+		}
+		encoded, err := json.Marshal(response)
+		if err != nil {
+			log.Fatalf("encode companion control response: %v", err)
+		}
+		fmt.Println(string(encoded))
+		if !response.OK {
+			os.Exit(1)
+		}
 		return
 	}
 	probeHandled, err := runHardwareProbeIfRequested(os.Stdout)

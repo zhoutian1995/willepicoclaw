@@ -109,6 +109,7 @@ func TestCompanionBehaviorBlockingModesConsumeCurrentArrival(t *testing.T) {
 		"privacy": (*companionBehaviorMachine).SetPrivacy,
 		"sleep":   (*companionBehaviorMachine).SetSleeping,
 		"mute":    (*companionBehaviorMachine).SetMuted,
+		"pause":   (*companionBehaviorMachine).SetPaused,
 	}
 	for name, setMode := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -538,5 +539,63 @@ func TestCompanionBehaviorConstructorRejectsUnsafeInputs(t *testing.T) {
 	}
 	if _, err := openCompanionBehaviorStore("", behaviorTestDeviceID); err == nil {
 		t.Fatal("empty state directory accepted")
+	}
+}
+
+func TestCompanionOwnerMissingGraceEndsArrivalAfterDelay(t *testing.T) {
+	machine, now := readyBehaviorMachine(t, true)
+	owner := validVisionStatus()
+	owner.IdentityState = "owner"
+	owner.IdentitySimilarityMilli = 820
+	owner.IdentityGeneration = 1
+	decision, err := machine.ApplyVisionStatus(now, owner)
+	if err != nil || !decision.GreetingRequested {
+		t.Fatalf("owner decision=%+v err=%v", decision, err)
+	}
+	if _, err := machine.MarkGreetingStarted(now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := machine.MarkGreetingFinished(now); err != nil {
+		t.Fatal(err)
+	}
+
+	none := validVisionStatus()
+	none.Generation = 4
+	none.ProbeLastPTS = 3_000_000
+	none.PersonPTSUS = 3_000_000
+	none.PersonDetections = 0
+	none.PersonEventSequence = 0
+	none.PersonState = "none"
+	none.PersonDirection = "none"
+	none.PersonCount = 0
+	none.PersonConfidenceMilli = 0
+	none.PersonTargetXMilli = 0
+	none.PersonTargetYMilli = 0
+	none.PersonTargetWidthMilli = 0
+	none.PersonTargetHeightMilli = 0
+	none.PersonTrackID = 0
+	none.PersonTargetValid = false
+	none.PersonTrackingAllowed = false
+	none.IdentityState = "none"
+	none.IdentityGeneration = 4
+
+	decision, err = machine.ApplyVisionStatus(now.Add(time.Second), none)
+	if err != nil || decision.Reason != "owner-missing-grace" ||
+		!machine.Snapshot().OwnerPresent ||
+		machine.Snapshot().OwnerMissingSinceUnixMilli == 0 {
+		t.Fatalf("grace decision=%+v snapshot=%+v err=%v",
+			decision, machine.Snapshot(), err)
+	}
+	none.Generation = 5
+	none.ProbeLastPTS = 4_000_000
+	none.PersonPTSUS = 4_000_000
+	decision, err = machine.ApplyVisionStatus(
+		now.Add(companionOwnerLeaveGrace+2*time.Second), none,
+	)
+	if err != nil || machine.Snapshot().OwnerPresent ||
+		machine.Snapshot().PersonIdentity != behaviorIdentityNone ||
+		machine.Snapshot().OwnerMissingSinceUnixMilli != 0 {
+		t.Fatalf("leave decision=%+v snapshot=%+v err=%v",
+			decision, machine.Snapshot(), err)
 	}
 }
