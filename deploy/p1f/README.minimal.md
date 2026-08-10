@@ -87,8 +87,11 @@ are not written to normal logs.
 The optional companion.voice block adds one local voice turn without
 changing the Feishu event path. -companion-voice-once runs a fixed sequence: a
 bounded low-volume cue, an eight-second ADC WAV capture, a separate KWS process,
-an OpenAI-compatible /audio/transcriptions request, one chat completion, and
-the existing semantic-action resolver. The cue is retried at most three times.
+an OpenAI-compatible /audio/transcriptions request, one chat completion, the
+existing semantic-action resolver, a bounded /audio/speech WAV request, and
+playback through the same C13 audio probe. Speech text is capped at 160 runes;
+the WAV must be mono 16-bit PCM, at most 12 seconds and about 1.15 MiB, and is
+published only at /tmp/p1f-companion-response.wav. The cue is retried at most three times.
 The capture is a single regular file of at most 1 MiB and is deleted on every
 exit. ADC capture and KWS remain separate OS processes because the C13 IPU
 shuts down when both runtimes are opened in one process lineage. A no-wake
@@ -96,6 +99,18 @@ result exits successfully with wake_detected=false and does not call
 transcription or the chat model. Live positive wake/transcription acceptance
 remains a later human-assisted board check; host tests cover the complete
 positive cloud turn.
+
+When both `companion` and `companion.voice` are enabled, the normal service
+starts a bounded voice runtime. It opens a capture window only after a verified
+owner has been greeted and the behavior state is `waiting-wake` with the
+network online. Visitor, uncertain, offline, muted, sleeping, fault, and
+stopping states keep the runtime dormant. Owner departure, network loss, or
+shutdown cancels an active capture, KWS, transcription, or model request
+through its context. Successful no-wake windows wait
+`listen_interval_seconds` before trying again. Failures use exponential
+backoff from `failure_backoff_seconds` through
+`max_failure_backoff_seconds`. The one-shot flag remains available as a
+separate diagnostic path.
 
 It intentionally excludes the general PicoClaw gateway, other channels, media,
 tools, skills, MCP, cron, SQLite, long-term memory, and self-update.

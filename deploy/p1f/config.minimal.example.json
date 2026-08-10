@@ -38,9 +38,16 @@
       "kws_keywords_path": "/tmp/p1f-kws-keywords.txt",
       "wake_phrase": "呼叫手机",
       "transcription_model": "gpt-4o-mini-transcribe",
+      "tts_model": "gpt-4o-mini-tts",
+      "tts_voice": "alloy",
+      "tts_timeout_seconds": 30,
       "cue_timeout_seconds": 15,
       "capture_timeout_seconds": 20,
-      "kws_timeout_seconds": 40
+      "kws_timeout_seconds": 40,
+      "idle_poll_millis": 1000,
+      "listen_interval_seconds": 3,
+      "failure_backoff_seconds": 5,
+      "max_failure_backoff_seconds": 60
     }
   }
 }

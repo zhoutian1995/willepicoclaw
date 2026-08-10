@@ -477,19 +477,26 @@ type config struct {
 		PollIntervalMillis      int  `json:"poll_interval_millis"`
 		GreetingCooldownSeconds int  `json:"greeting_cooldown_seconds"`
 		Voice                   struct {
-			Enabled            bool   `json:"enabled"`
-			CueBinary          string `json:"cue_binary"`
-			CaptureBinary      string `json:"capture_binary"`
-			KWSBinary          string `json:"kws_binary"`
-			CapturePath        string `json:"capture_path"`
-			KWSModelPath       string `json:"kws_model_path"`
-			KWSUnitsPath       string `json:"kws_units_path"`
-			KWSKeywordsPath    string `json:"kws_keywords_path"`
-			WakePhrase         string `json:"wake_phrase"`
-			TranscriptionModel string `json:"transcription_model"`
-			CueTimeoutSeconds  int    `json:"cue_timeout_seconds"`
-			CaptureTimeoutSecs int    `json:"capture_timeout_seconds"`
-			KWSTimeoutSeconds  int    `json:"kws_timeout_seconds"`
+			Enabled                  bool   `json:"enabled"`
+			CueBinary                string `json:"cue_binary"`
+			CaptureBinary            string `json:"capture_binary"`
+			KWSBinary                string `json:"kws_binary"`
+			CapturePath              string `json:"capture_path"`
+			KWSModelPath             string `json:"kws_model_path"`
+			KWSUnitsPath             string `json:"kws_units_path"`
+			KWSKeywordsPath          string `json:"kws_keywords_path"`
+			WakePhrase               string `json:"wake_phrase"`
+			TranscriptionModel       string `json:"transcription_model"`
+			CueTimeoutSeconds        int    `json:"cue_timeout_seconds"`
+			TTSModel                 string `json:"tts_model"`
+			TTSVoice                 string `json:"tts_voice"`
+			TTSTimeoutSeconds        int    `json:"tts_timeout_seconds"`
+			CaptureTimeoutSecs       int    `json:"capture_timeout_seconds"`
+			KWSTimeoutSeconds        int    `json:"kws_timeout_seconds"`
+			IdlePollMillis           int    `json:"idle_poll_millis"`
+			ListenIntervalSeconds    int    `json:"listen_interval_seconds"`
+			FailureBackoffSeconds    int    `json:"failure_backoff_seconds"`
+			MaxFailureBackoffSeconds int    `json:"max_failure_backoff_seconds"`
 		} `json:"voice"`
 	} `json:"companion"`
 }
@@ -1640,27 +1647,28 @@ func (c *unixHardwareActionClient) StopAll(ctx context.Context) error {
 }
 
 type service struct {
-	cfg         *config
-	ctx         context.Context
-	admissionMu sync.Mutex
-	appSecret   string
-	verify      string
-	encrypt     string
-	botOpenID   string
-	model       *openAIClient
-	hwsvc       hardwareActionClient
-	sessions    *sessionStore
-	executor    *sessionExecutor
-	deduper     *messageDeduper
-	outbox      *diskOutbox
-	http        *http.Client
-	deliveryMu  sync.Mutex
-	tokenMu     sync.Mutex
-	token       string
-	tokenTill   time.Time
-	tlsConfig   *tls.Config
-	companion   *companionRuntime
-	voice       *companionVoicePipeline
+	cfg          *config
+	ctx          context.Context
+	admissionMu  sync.Mutex
+	appSecret    string
+	verify       string
+	encrypt      string
+	botOpenID    string
+	model        *openAIClient
+	hwsvc        hardwareActionClient
+	sessions     *sessionStore
+	executor     *sessionExecutor
+	deduper      *messageDeduper
+	outbox       *diskOutbox
+	http         *http.Client
+	deliveryMu   sync.Mutex
+	tokenMu      sync.Mutex
+	token        string
+	tokenTill    time.Time
+	tlsConfig    *tls.Config
+	companion    *companionRuntime
+	voice        *companionVoicePipeline
+	voiceRuntime *companionVoiceRuntime
 }
 
 func disabledReplyFor(userText string) string {
@@ -4276,6 +4284,19 @@ func newService(cfg *config) (*service, error) {
 		if err != nil {
 			return nil, fmt.Errorf("initialize companion voice: %w", err)
 		}
+		if svc.companion != nil {
+			svc.voiceRuntime, err = newCompanionVoiceRuntime(
+				svc.companion.VoiceWindowOpen,
+				svc.runCompanionVoiceOnce,
+				time.Duration(cfg.Companion.Voice.IdlePollMillis)*time.Millisecond,
+				time.Duration(cfg.Companion.Voice.ListenIntervalSeconds)*time.Second,
+				time.Duration(cfg.Companion.Voice.FailureBackoffSeconds)*time.Second,
+				time.Duration(cfg.Companion.Voice.MaxFailureBackoffSeconds)*time.Second,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("initialize companion voice runtime: %w", err)
+			}
+		}
 	}
 	return svc, nil
 }
@@ -4391,8 +4412,18 @@ func runService(
 	} else {
 		close(companionDone)
 	}
+	voiceDone := make(chan struct{})
+	if svc.voiceRuntime != nil {
+		go func() {
+			defer close(voiceDone)
+			svc.voiceRuntime.Run(ctx)
+		}()
+	} else {
+		close(voiceDone)
+	}
 	defer func() {
 		cancel()
+		<-voiceDone
 		<-companionDone
 	}()
 

@@ -78,6 +78,24 @@ func (r *companionRuntime) SetNetworkOnline(online bool) error {
 	return r.saveLocked()
 }
 
+func (r *companionRuntime) VoiceWindowOpen() bool {
+	if r == nil || r.machine == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	snapshot := r.machine.Snapshot()
+	return snapshot.HardwareReady &&
+		snapshot.NetworkOnline &&
+		snapshot.OwnerPresent &&
+		snapshot.PersonIdentity == behaviorIdentityOwner &&
+		snapshot.ActiveState == behaviorWaitingWake &&
+		!snapshot.GreetingPending &&
+		!snapshot.GreetingInProgress &&
+		!snapshot.Privacy && !snapshot.Sleeping && !snapshot.Muted &&
+		!snapshot.Faulted && !snapshot.Stopping
+}
+
 func (r *companionRuntime) performGreeting(ctx context.Context) error {
 	r.mu.Lock()
 	now := r.now()

@@ -73,6 +73,19 @@ func (f *fakeCompanionTranscriber) Transcribe(
 	return f.text, nil
 }
 
+type fakeCompanionSpeaker struct {
+	text  string
+	calls int
+}
+
+func (f *fakeCompanionSpeaker) Speak(
+	_ context.Context, text string,
+) error {
+	f.text = text
+	f.calls++
+	return nil
+}
+
 func TestParseWakeDetectionAndStripPhrase(t *testing.T) {
 	output := []byte("[INFO] Wake word detected. index=0, text=呼叫手机, score=-0.371\n")
 	if !parseWakeDetection(output, "呼叫手机") || parseWakeDetection(output, "救命救命") {
@@ -199,6 +212,7 @@ func TestServiceRunCompanionVoiceOnceCompletesCloudTurn(t *testing.T) {
 	cfg := &config{}
 	cfg.Model.TimeoutSecs = 2
 	cfg.Hardware.ActionTimeoutMillis = 250
+	speaker := &fakeCompanionSpeaker{}
 	svc := &service{
 		cfg: cfg,
 		voice: &companionVoicePipeline{
@@ -213,7 +227,7 @@ func TestServiceRunCompanionVoiceOnceCompletesCloudTurn(t *testing.T) {
 				CueTimeout:         time.Second, CaptureTimeout: time.Second,
 				KWSTimeout: time.Second,
 			},
-			runner: runner, transcriber: transcriber,
+			runner: runner, transcriber: transcriber, speaker: speaker,
 		},
 		model: &openAIClient{
 			endpoint: server.URL, apiKey: "test-key", model: "test-model",
@@ -228,6 +242,9 @@ func TestServiceRunCompanionVoiceOnceCompletesCloudTurn(t *testing.T) {
 		turn.Transcript != userText ||
 		turn.Reply != "\u8fd9\u662f\u4e00\u4e2a\u6d4b\u8bd5\u7b11\u8bdd\u3002" {
 		t.Fatalf("user_text=%q turn=%+v", userText, turn)
+	}
+	if speaker.calls != 1 || speaker.text != turn.Reply {
+		t.Fatalf("speaker calls=%d text=%q", speaker.calls, speaker.text)
 	}
 	if _, err := os.Stat(capturePath); !os.IsNotExist(err) {
 		t.Fatalf("temporary capture still exists: %v", err)

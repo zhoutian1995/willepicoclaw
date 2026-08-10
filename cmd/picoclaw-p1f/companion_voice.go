@@ -28,6 +28,8 @@ const (
 	maxTranscriptionBytes  = 64 * 1024
 	defaultWakePhrase      = "呼叫手机"
 	defaultTranscriptModel = "gpt-4o-mini-transcribe"
+	defaultTTSModel        = "gpt-4o-mini-tts"
+	defaultTTSVoice        = "alloy"
 )
 
 type companionVoiceConfig struct {
@@ -86,6 +88,7 @@ type openAITranscriptionClient struct {
 
 type companionVoicePipeline struct {
 	config      companionVoiceConfig
+	speaker     companionSpeaker
 	runner      companionVoiceRunner
 	transcriber companionTranscriber
 }
@@ -123,6 +126,20 @@ func normalizeCompanionVoiceConfig(cfg *config) error {
 	if len(voice.TranscriptionModel) > 128 {
 		return errors.New("companion voice transcription_model is too long")
 	}
+	voice.TTSModel = strings.TrimSpace(voice.TTSModel)
+	if voice.TTSModel == "" {
+		voice.TTSModel = defaultTTSModel
+	}
+	if len(voice.TTSModel) > 128 {
+		return errors.New("companion voice tts_model is too long")
+	}
+	voice.TTSVoice = strings.TrimSpace(voice.TTSVoice)
+	if voice.TTSVoice == "" {
+		voice.TTSVoice = defaultTTSVoice
+	}
+	if !utf8.ValidString(voice.TTSVoice) || len(voice.TTSVoice) > 64 {
+		return errors.New("companion voice tts_voice is invalid")
+	}
 	if voice.CueTimeoutSeconds == 0 {
 		voice.CueTimeoutSeconds = 15
 	}
@@ -132,10 +149,38 @@ func normalizeCompanionVoiceConfig(cfg *config) error {
 	if voice.KWSTimeoutSeconds == 0 {
 		voice.KWSTimeoutSeconds = 40
 	}
+	if voice.TTSTimeoutSeconds == 0 {
+		voice.TTSTimeoutSeconds = 30
+	}
+	if voice.IdlePollMillis == 0 {
+		voice.IdlePollMillis = 1000
+	}
+	if voice.ListenIntervalSeconds == 0 {
+		voice.ListenIntervalSeconds = 3
+	}
+	if voice.FailureBackoffSeconds == 0 {
+		voice.FailureBackoffSeconds = 5
+	}
+	if voice.MaxFailureBackoffSeconds == 0 {
+		voice.MaxFailureBackoffSeconds = 60
+	}
 	if voice.CueTimeoutSeconds < 1 || voice.CueTimeoutSeconds > 30 ||
 		voice.CaptureTimeoutSecs < 8 || voice.CaptureTimeoutSecs > 60 ||
-		voice.KWSTimeoutSeconds < 1 || voice.KWSTimeoutSeconds > 60 {
+		voice.KWSTimeoutSeconds < 1 || voice.KWSTimeoutSeconds > 60 ||
+		voice.TTSTimeoutSeconds < 5 || voice.TTSTimeoutSeconds > 60 {
 		return errors.New("companion voice timeout is outside the supported range")
+	}
+	if voice.IdlePollMillis < 250 || voice.IdlePollMillis > 5000 ||
+		voice.ListenIntervalSeconds < 1 || voice.ListenIntervalSeconds > 300 ||
+		voice.FailureBackoffSeconds < 1 || voice.FailureBackoffSeconds > 300 ||
+		voice.MaxFailureBackoffSeconds < 1 ||
+		voice.MaxFailureBackoffSeconds > 600 {
+		return errors.New("companion voice runtime delay is outside the supported range")
+	}
+	if voice.MaxFailureBackoffSeconds < voice.FailureBackoffSeconds {
+		return errors.New(
+			"companion voice max_failure_backoff_seconds is below failure_backoff_seconds",
+		)
 	}
 	return nil
 }
@@ -162,6 +207,7 @@ func newCompanionVoicePipelineFromConfig(
 		return nil, errors.New("companion voice transcription client is incomplete")
 	}
 	voice := cfg.Companion.Voice
+	runner := osCompanionVoiceRunner{}
 	return &companionVoicePipeline{
 		config: companionVoiceConfig{
 			CueBinary: voice.CueBinary, CaptureBinary: voice.CaptureBinary,
@@ -174,7 +220,12 @@ func newCompanionVoicePipelineFromConfig(
 			CaptureTimeout:     time.Duration(voice.CaptureTimeoutSecs) * time.Second,
 			KWSTimeout:         time.Duration(voice.KWSTimeoutSeconds) * time.Second,
 		},
-		runner: osCompanionVoiceRunner{},
+		runner: runner,
+		speaker: newOpenAICompanionSpeechPlayer(
+			cfg.Model.APIBase, apiKey, voice.TTSModel, voice.TTSVoice,
+			voice.CueBinary, customHeaders, httpClient, runner,
+			time.Duration(voice.TTSTimeoutSeconds)*time.Second,
+		),
 		transcriber: &openAITranscriptionClient{
 			endpoint: transcriptionEndpoint(cfg.Model.APIBase), apiKey: apiKey,
 			model: voice.TranscriptionModel, customHeaders: customHeaders,
@@ -394,5 +445,10 @@ func (s *service) runCompanionVoiceOnce(
 	turn.Reply = s.resolveModelReply(actionCtx,
 		fmt.Sprintf("companion-voice-%d", time.Now().UnixNano()), reply)
 	actionCancel()
+	if s.voice.speaker != nil {
+		if err := s.voice.speaker.Speak(ctx, turn.Reply); err != nil {
+			return turn, fmt.Errorf("speak voice reply: %w", err)
+		}
+	}
 	return turn, nil
 }
