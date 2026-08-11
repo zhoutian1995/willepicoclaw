@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"path/filepath"
 	"testing"
@@ -38,6 +39,15 @@ func TestDecodeCompanionOwnerIdentityResult(t *testing.T) {
 	invalid.Outcome = "no-face"
 	if err := validateCompanionOwnerIdentityResult(invalid); err == nil {
 		t.Fatal("no-face result with face metadata accepted")
+	}
+	backendFailure := validOwnerIdentityResult()
+	backendFailure.OK = false
+	backendFailure.Error = "owner-identify-failed"
+	err = validateCompanionOwnerIdentityResult(backendFailure)
+	var typedFailure *companionOwnerIdentityFailure
+	if !errors.As(err, &typedFailure) ||
+		typedFailure.Reason != "owner-identify-failed" {
+		t.Fatalf("backend failure=%T %v", err, err)
 	}
 }
 

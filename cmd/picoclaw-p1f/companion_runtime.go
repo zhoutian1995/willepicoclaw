@@ -20,23 +20,34 @@ type companionHardwareClient interface {
 	OwnerIdentify(context.Context) (companionOwnerIdentityResult, error)
 }
 
-const defaultCompanionGreetingText = "周老板你好，很高兴见到你。"
+const (
+	defaultCompanionGreetingText          = "周老板你好，很高兴见到你。"
+	companionOwnerIdentityRetryBase       = 30 * time.Second
+	companionOwnerIdentityRetryMax        = 5 * time.Minute
+	companionOwnerIdentityBackendCooldown = 5 * time.Minute
+	companionFollowLimitRetryBase         = 2 * time.Minute
+	companionFollowLimitRetryMax          = 10 * time.Minute
+)
 
 var errCompanionActionsBlocked = errors.New("companion actions are blocked")
 
 type companionRuntime struct {
-	mu                sync.Mutex
-	machine           *companionBehaviorMachine
-	store             *companionBehaviorStore
-	hardware          companionHardwareClient
-	pollInterval      time.Duration
-	actionTimeout     time.Duration
-	now               func() time.Time
-	nextActionID      uint64
-	activeActions     map[uint64]context.CancelFunc
-	nextObservationID uint64
-	greetingSpeaker   companionSpeaker
-	greetingText      string
+	mu                    sync.Mutex
+	machine               *companionBehaviorMachine
+	store                 *companionBehaviorStore
+	hardware              companionHardwareClient
+	pollInterval          time.Duration
+	actionTimeout         time.Duration
+	now                   func() time.Time
+	nextActionID          uint64
+	activeActions         map[uint64]context.CancelFunc
+	nextObservationID     uint64
+	ownerIdentityFailures uint64
+	ownerIdentityRetryAt  time.Time
+	followLimitFailures   uint64
+	followSuppressedUntil time.Time
+	greetingSpeaker       companionSpeaker
+	greetingText          string
 }
 
 func newCompanionRuntime(
@@ -346,9 +357,102 @@ func (r *companionRuntime) nextObservationMessageID() string {
 		r.now().UnixNano(), r.nextObservationID)
 }
 
+func companionRetryDelay(
+	base, maximum time.Duration, failures uint64,
+) time.Duration {
+	if failures == 0 {
+		return 0
+	}
+	delay := base
+	for count := uint64(1); count < failures && delay < maximum; count++ {
+		if delay > maximum/2 {
+			return maximum
+		}
+		delay *= 2
+	}
+	if delay > maximum {
+		return maximum
+	}
+	return delay
+}
+
+func uncertainOwnerIdentity(
+	status companionVisionStatus,
+) companionVisionStatus {
+	status.IdentityState = "uncertain"
+	status.IdentitySimilarityMilli = 0
+	status.IdentityGeneration = status.Generation
+	return status
+}
+
+func (r *companionRuntime) ownerIdentityRetryBlocked() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.now().Before(r.ownerIdentityRetryAt)
+}
+
+func (r *companionRuntime) deferOwnerIdentity(
+	identityErr error,
+) (time.Duration, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ownerIdentityFailures++
+	delay := companionRetryDelay(
+		companionOwnerIdentityRetryBase,
+		companionOwnerIdentityRetryMax,
+		r.ownerIdentityFailures,
+	)
+	var backendFailure *companionOwnerIdentityFailure
+	if errors.As(identityErr, &backendFailure) &&
+		delay < companionOwnerIdentityBackendCooldown {
+		delay = companionOwnerIdentityBackendCooldown
+	}
+	r.ownerIdentityRetryAt = r.now().Add(delay)
+	return delay, r.ownerIdentityFailures
+}
+
+func (r *companionRuntime) clearOwnerIdentityRetry() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ownerIdentityFailures = 0
+	r.ownerIdentityRetryAt = time.Time{}
+}
+
+func (r *companionRuntime) observationAction() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.now().Before(r.followSuppressedUntil) {
+		return "camera-inspect-bounded"
+	}
+	return "person-follow-bounded"
+}
+
+func (r *companionRuntime) deferFollowAfterLimit() (time.Duration, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.followLimitFailures++
+	delay := companionRetryDelay(
+		companionFollowLimitRetryBase,
+		companionFollowLimitRetryMax,
+		r.followLimitFailures,
+	)
+	r.followSuppressedUntil = r.now().Add(delay)
+	return delay, r.followLimitFailures
+}
+
+func (r *companionRuntime) clearFollowLimitRetry() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.followLimitFailures = 0
+	r.followSuppressedUntil = time.Time{}
+}
+
 func (r *companionRuntime) identifyOwner(
 	ctx context.Context, status companionVisionStatus,
 ) (companionVisionStatus, error) {
+	if r.ownerIdentityRetryBlocked() {
+		return uncertainOwnerIdentity(status), nil
+	}
 	actionCtx, finish, err := r.beginAction(ctx)
 	if err != nil {
 		return companionVisionStatus{}, err
@@ -356,8 +460,17 @@ func (r *companionRuntime) identifyOwner(
 	defer finish()
 	identity, err := r.hardware.OwnerIdentify(actionCtx)
 	if err != nil {
-		return companionVisionStatus{}, err
+		if ctx.Err() != nil {
+			return companionVisionStatus{}, ctx.Err()
+		}
+		delay, failures := r.deferOwnerIdentity(err)
+		log.Printf(
+			"companion owner identity deferred after failure=%d retry=%s: %v",
+			failures, delay, err,
+		)
+		return uncertainOwnerIdentity(status), nil
 	}
+	r.clearOwnerIdentityRetry()
 	status.IdentityGeneration = identity.Generation
 	status.IdentitySimilarityMilli = identity.SimilarityMilli
 	switch identity.Outcome {
@@ -374,19 +487,32 @@ func (r *companionRuntime) identifyOwner(
 }
 
 func (r *companionRuntime) observe(ctx context.Context) (companionVisionStatus, error) {
+	action := r.observationAction()
 	actionCtx, cancel := context.WithTimeout(ctx, r.actionTimeout)
 	result, err := r.DoAction(
-		actionCtx, r.nextObservationMessageID(), "person-follow-bounded",
+		actionCtx, r.nextObservationMessageID(), action,
 	)
 	cancel()
 	if err != nil {
 		return companionVisionStatus{}, err
 	}
 	if result.Status != "completed" {
-		return companionVisionStatus{}, fmt.Errorf(
-			"person follow did not complete: status=%s reason=%s",
-			result.Status, result.Reason,
-		)
+		if action == "person-follow-bounded" &&
+			result.Status == "rejected" &&
+			result.Reason == "motor-logical-limit" {
+			delay, failures := r.deferFollowAfterLimit()
+			log.Printf(
+				"companion follow frozen at motor logical limit failure=%d retry=%s",
+				failures, delay,
+			)
+		} else {
+			return companionVisionStatus{}, fmt.Errorf(
+				"%s did not complete: status=%s reason=%s",
+				action, result.Status, result.Reason,
+			)
+		}
+	} else if action == "person-follow-bounded" {
+		r.clearFollowLimitRetry()
 	}
 	status, err := r.hardware.VisionStatus(ctx)
 	if err != nil {

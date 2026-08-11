@@ -19,6 +19,14 @@ const (
 	companionOwnerIdentityTimeout  = 60 * time.Second
 )
 
+type companionOwnerIdentityFailure struct {
+	Reason string
+}
+
+func (e *companionOwnerIdentityFailure) Error() string {
+	return "owner identity failed: " + e.Reason
+}
+
 type companionOwnerIdentityResult struct {
 	OK              bool   `json:"ok"`
 	Service         string `json:"service"`
@@ -85,7 +93,7 @@ func validateCompanionOwnerIdentityResult(result companionOwnerIdentityResult) e
 		if result.Error == "" || len(result.Error) > 64 {
 			return errors.New("owner identity failure reason is invalid")
 		}
-		return fmt.Errorf("owner identity failed: %s", result.Error)
+		return &companionOwnerIdentityFailure{Reason: result.Error}
 	}
 	if result.Error != "" || result.State != "cold" || result.Generation == 0 ||
 		result.Frames != 16 || result.FaceFrames > result.Frames ||

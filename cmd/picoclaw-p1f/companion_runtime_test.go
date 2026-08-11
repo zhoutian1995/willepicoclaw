@@ -16,10 +16,12 @@ type fakeCompanionHardware struct {
 	visionCalls   int
 	identityCalls int
 	followCalls   int
+	inspectCalls  int
 	actionCalls   int
 	action        string
 	result        hardwareActionResult
 	identity      companionOwnerIdentityResult
+	followResult  hardwareActionResult
 	err           error
 	identityErr   error
 }
@@ -54,6 +56,15 @@ func (f *fakeCompanionHardware) DoAction(
 	}
 	if action == "person-follow-bounded" {
 		f.followCalls++
+		if f.followResult.Status != "" {
+			return f.followResult, f.err
+		}
+		return hardwareActionResult{
+			Status: "completed", Reason: "ok", Action: action,
+		}, f.err
+	}
+	if action == "camera-inspect-bounded" {
+		f.inspectCalls++
 		return hardwareActionResult{
 			Status: "completed", Reason: "ok", Action: action,
 		}, f.err
@@ -426,6 +437,84 @@ func TestCompanionRuntimePauseCancelsInFlightAction(t *testing.T) {
 	}
 	if hardware.calls.Load() != 1 {
 		t.Fatalf("in-flight hardware calls=%d", hardware.calls.Load())
+	}
+}
+
+func TestCompanionRuntimeBacksOffOwnerIdentityBackendFailure(t *testing.T) {
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("owner", 1, 1_000_000),
+		result: hardwareActionResult{Status: "completed", Action: "play-cue"},
+		identityErr: &companionOwnerIdentityFailure{
+			Reason: "owner-identify-failed",
+		},
+	}
+	runtime := newTestCompanionRuntime(t, hardware)
+	now := time.Unix(2_000_000_000, 0)
+	runtime.now = func() time.Time { return now }
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatalf("first failed identity poll: %v", err)
+	}
+	if hardware.identityCalls != 1 || hardware.actionCalls != 0 {
+		t.Fatalf("identity=%d actions=%d",
+			hardware.identityCalls, hardware.actionCalls)
+	}
+	if snapshot := runtime.machine.Snapshot(); snapshot.OwnerPresent ||
+		snapshot.PersonIdentity != behaviorIdentityUncertain {
+		t.Fatalf("failed identity snapshot=%+v", snapshot)
+	}
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatalf("backoff poll: %v", err)
+	}
+	if hardware.identityCalls != 1 {
+		t.Fatalf("identity retried during backoff: %d", hardware.identityCalls)
+	}
+	hardware.identityErr = nil
+	hardware.status = runtimeVisionStatus("owner", 2, 2_000_000)
+	now = now.Add(companionOwnerIdentityBackendCooldown + time.Millisecond)
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatalf("post-backoff identity poll: %v", err)
+	}
+	if hardware.identityCalls != 2 || hardware.actionCalls != 1 {
+		t.Fatalf("post-backoff identity=%d actions=%d",
+			hardware.identityCalls, hardware.actionCalls)
+	}
+}
+
+func TestCompanionRuntimeFreezesFollowAtMotorLogicalLimit(t *testing.T) {
+	hardware := &fakeCompanionHardware{
+		status: runtimeVisionStatus("visitor", 1, 1_000_000),
+		followResult: hardwareActionResult{
+			Status: "rejected", Reason: "motor-logical-limit",
+			Action: "person-follow-bounded",
+		},
+	}
+	runtime := newTestCompanionRuntime(t, hardware)
+	now := time.Unix(2_000_000_000, 0)
+	runtime.now = func() time.Time { return now }
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatalf("limit poll: %v", err)
+	}
+	if hardware.followCalls != 1 || hardware.inspectCalls != 0 ||
+		hardware.identityCalls != 1 {
+		t.Fatalf("limit follow=%d inspect=%d identity=%d",
+			hardware.followCalls, hardware.inspectCalls,
+			hardware.identityCalls)
+	}
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatalf("frozen poll: %v", err)
+	}
+	if hardware.followCalls != 1 || hardware.inspectCalls != 1 {
+		t.Fatalf("frozen follow=%d inspect=%d",
+			hardware.followCalls, hardware.inspectCalls)
+	}
+	hardware.followResult = hardwareActionResult{}
+	now = now.Add(companionFollowLimitRetryBase + time.Millisecond)
+	if err := runtime.pollOnce(context.Background()); err != nil {
+		t.Fatalf("follow retry poll: %v", err)
+	}
+	if hardware.followCalls != 2 || hardware.inspectCalls != 1 {
+		t.Fatalf("retry follow=%d inspect=%d",
+			hardware.followCalls, hardware.inspectCalls)
 	}
 }
 
